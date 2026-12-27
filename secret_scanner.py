@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Find leaked credentials in Git changes, using known formats and entropy.
+
+One file, standard library only (Python 3.9+), so the same code runs as a
+pre-commit hook and as a GitHub Action.
+
+    secret_scanner.py staged            scan what is about to be committed
+    secret_scanner.py range BASE HEAD   scan every commit in BASE..HEAD
+    secret_scanner.py history [REV]     scan every commit reachable from REV
+    secret_scanner.py ci                pick the range from the GitHub event
+    secret_scanner.py install           install the pre-commit hook
+
+Exit status: 0 = clean, 1 = secrets found, 2 = the scan could not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Iterable, Iterator, NamedTuple, Optional
+
+IGNORE_FILE = ".secretsignore"
+
+
+class ScanError(Exception):
+    """The scan could not be completed. Never treated as a clean result."""
+
+
+# --------------------------------------------------------------------------
+# Detector 1: known formats
+# --------------------------------------------------------------------------
+
+
+class Rule(NamedTuple):
+    id: str
+    pattern: re.Pattern
+    # Characters that are safe to print because every such secret has them.
+    visible: int = 4
+
+
+def _token(body: str) -> re.Pattern:
+    """A token that is not the tail of a longer word."""
+    return re.compile(r"(?<![A-Za-z0-9])(?:" + body + ")")
+
+
+# If a pattern has a group, group 1 is the secret; otherwise the whole match is.
+RULES = [
+    Rule("aws-access-key", _token(r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])")),
+    Rule("github-token", _token(r"gh[pour]_[A-Za-z0-9]{36,}|ghs_[\w.\-]{36,}")),
+    Rule("github-fine-grained-token", _token(r"github_pat_\w{60,}")),
+    Rule("gitlab-token", _token(r"glpat-[\w\-]{20,}")),
+    Rule("slack-token", _token(r"xox[abeoprs]-[A-Za-z0-9\-]{16,}|xapp-\d-[A-Za-z0-9\-]{16,}")),
+    Rule("slack-webhook", re.compile(r"hooks\.slack\.com/services/(T\w{6,}/B\w{6,}/\w{16,})"), 0),
+    Rule("stripe-key", _token(r"[sr]k_live_[A-Za-z0-9]{16,}")),
+    Rule("google-api-key", _token(r"AIza[\w\-]{35}(?![\w\-])")),
+    Rule("anthropic-key", _token(r"sk-ant-[\w\-]{20,}")),
+    Rule("openai-key", _token(r"sk-(?:proj|svcacct|admin)-[\w\-]{20,}|sk-[A-Za-z0-9]{40,}"), 3),
+    Rule("huggingface-token", _token(r"hf_[A-Za-z0-9]{30,}"), 3),
+    Rule("npm-token", _token(r"npm_[A-Za-z0-9]{36}")),
+    Rule("pypi-token", _token(r"pypi-AgEIcHlwaS5vcmc[\w\-]{50,}")),
+    Rule("sendgrid-key", _token(r"SG\.[\w\-]{22}\.[\w\-]{43}"), 3),
+    Rule("digitalocean-token", _token(r"do[opr]_v1_[a-f0-9]{64}")),
+    Rule("shopify-token", _token(r"shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}")),
+    Rule("jwt", re.compile(r"(?<![\w\-])eyJ[\w\-]{10,}\.eyJ[\w\-]{10,}\.[\w\-]{16,}"), 3),
+    # The lookahead skips code that only mentions the header as a constant.
+    Rule(
+        "private-key",
+        re.compile(
+            r"-----BEGIN (?:[A-Z0-9]{2,12} ){0,2}PRIVATE KEY(?: BLOCK)?-----"
+            r"(?=\s*$|\\[nr]|\s*[A-Za-z0-9+/])"
+        ),
+        10,
+    ),
+]
+
+URL_PASSWORD = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9+.\-]{1,20}://"
+    r"([^\s:/@\"'`<>]{0,100}):([^\s/@\"'`<>]{3,200})@[\w\[]"
+)
+AUTH_HEADER = re.compile(r"(?i)\b(?:bearer|basic)\s{1,4}([A-Za-z0-9+/_.=~\-]{20,512})")
+
+
+# --------------------------------------------------------------------------
+# Detector 2: entropy, weighted by the name the value is assigned to
+# --------------------------------------------------------------------------
+
+
+def entropy(s: str) -> float:
+    """Shannon entropy in bits per character."""
+    return -sum(n / len(s) * math.log2(n / len(s)) for n in Counter(s).values())
+
+
+# `name =`, `"name":`, `name: Type =`, `["name"] =`, `name("`, `"name", "`.
+# Only the left-hand side is matched, so nested assignments are found too.
+ASSIGNMENT = re.compile(
+    r"(?<![\w.\-])([A-Za-z_][\w.\-]{0,80})(?:\\?[\"'`])?\]?\s{0,8}"
+    r"(:\s{0,4}[\w.\[\]|<>? ]{1,40}=(?!=)|:=|=>|={1,3}|!={1,2}|:|[,(])\s{0,8}"
+)
+QUOTED_VALUE = re.compile(r"[A-Za-z@]{0,2}\\?([\"'`])((?:(?!\1)[^\s\\]){8,256})\\?\1")
+BARE_VALUE = re.compile(r"([^\s\"'`,;(){}\[\]<>\\|&]{16,256})(?=[\s\"'`,;)}\]<>\\|&]|$)")
+# In config files, a bare word after `=` or `:` is a literal, not code.
+CONFIG_VALUE = re.compile(r"([^\s\"'`]{8,256})(?=\s|$)")
+# With an uninformative name, only token-like text is worth measuring.
+TOKEN_VALUE = re.compile(r"([A-Za-z0-9+/_=\-]{24,100})(?=[\s\"'`,;)}\]<>\\|&]|$)")
+LONE_STRING = re.compile(r"([\"'`])([A-Za-z0-9+/_=\-]{24,100})\1")
+
+PASSWORD_NAME = re.compile(r"passw(?:or)?d|passphrase|pwd")
+SECRET_NAME = re.compile(
+    r"secret|token(?!iz)|credential|"
+    r"(?:api|auth|access|private|encryption|signing|account|master|service)[_.\-]?key"
+)
+WEAK_NAME = re.compile(r"key|auth")
+# `token_url` or `secretName` describes a secret, it does not hold one.
+BENIGN_NAME = re.compile(
+    r"(?:name|id|ids|url|uri|path|file|type|count|limit|length|size|field|label|"
+    r"hash|sha|sha1|sha256|digest|checksum|expiry|tokens)$|public"
+)
+
+CONFIG_FILE = re.compile(
+    r"(?:^|/)(?:[^/]*\.env(?:\.[^/]*)?|\.(?:npmrc|pypirc|netrc)|Dockerfile[^/]*|"
+    r"[^/]*\.(?:ini|cfg|conf|config|properties|ya?ml|toml|tfvars|sh|bash|zsh)|[^/.]+)$"
+)
+# Generated files full of hashes. Known formats are still checked in them.
+NO_ENTROPY_FILE = re.compile(
+    r"(?:^|/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|"
+    r"packages\.lock\.json|gradle\.lockfile|[^/]*\.(?:lock|lockb|map|svg|min\.js|min\.css))$",
+    re.I,
+)
+
+
+# --------------------------------------------------------------------------
+# False-positive filters
+# --------------------------------------------------------------------------
+
+INLINE_IGNORE = re.compile(r"(?:#|//|/\*|<!--|--|;)\s*scanner:\s*ignore\b", re.I)
+PLACEHOLDER = re.compile(
+    r"example|placeholder|redacted|change[_\-]?me|your[_\-]|x{4}|\*{4}|\.{3}|^<.*>$", re.I
+)
+GENERIC_PLACEHOLDER = re.compile(
+    r"dummy|fake|sample|replace[_\-]?(?:me|this|with)|insert[_\-]|todo|"
+    r"\$\{|\$\(|\{\{|#\{|%\(|<%|\{\w*\}|^\$\w+$|^%\w+%$|^\w+://|"
+    r"\[(?:A-Z|0-9|\^|\\w)",  # regular expressions
+    re.I,
+)
+SEQUENCE = re.compile(r"abcdefgh|01234567|12345678", re.I)
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+HEX_HASH = re.compile(r"[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128}", re.I)
+# Hashes that are meant to be public, recognised by the label before them.
+HASH_LABEL = re.compile(r"checksum|integrity|digest|fingerprint|hash|(?<![a-z])(?:etag|sha\d|md5)", re.I)
+INTEGRITY = re.compile(r"sha(?:1|256|384|512)[-:]", re.I)
+DEV_PASSWORDS = {"password", "passwd", "pass", "pwd", "secret", "postgres", "root", "admin", "test", "guest"}
+
+
+def looks_like_words(s: str) -> bool:
+    """True for identifiers such as `user_access_token_v2` or `getUserById`.
+
+    Raw entropy does not separate these from random strings of the same length.
+    Random strings switch between letters and digits often, and their runs of
+    same-case letters are short.
+    """
+    switches = len(re.findall(r"(?=[A-Za-z][0-9]|[0-9][A-Za-z])", s))
+    runs = re.findall(r"[A-Z]?[a-z]+|[A-Z]+", s)
+    if not runs:
+        return False
+    average_run = sum(map(len, runs)) / len(runs)
+    return switches <= max(1, len(s) // 12) and average_run >= 2.5
+
+
+def classify(name: str) -> str:
+    """How strongly a variable name suggests that its value is a secret."""
+    name = name.lower()
+    if BENIGN_NAME.search(name):
+        return "none"
+    if PASSWORD_NAME.search(name):
+        return "password"
+    if SECRET_NAME.search(name):
+        return "secret"
+    return "weak" if WEAK_NAME.search(name) else "none"
+
+
+def is_suspicious(value: str, strength: str) -> bool:
+    """Decide whether a value with no known format is probably a secret."""
+    if PLACEHOLDER.search(value) or GENERIC_PLACEHOLDER.search(value):
+        return False
+    has_letter = re.search(r"[A-Za-z]", value)
+    has_digit = re.search(r"[0-9]", value)
+    if not has_letter:
+        return False
+    if strength == "password" and "/" not in value:
+        # People choose passwords, so they are allowed to look like words.
+        return bool(has_digit or re.search(r"[!@#$%^&*+?]", value)) and entropy(value) >= 2.5
+    if INTEGRITY.match(value) or SEQUENCE.search(value) or looks_like_words(value):
+        return False
+    if strength in ("password", "secret"):
+        return len(value) >= 12 and entropy(value) >= 3.0
+    if UUID.fullmatch(value) or HEX_HASH.fullmatch(value):
+        return False
+    if strength == "weak":
+        return len(value) >= 20 and bool(has_digit) and entropy(value) >= 3.5
+    return (
+        24 <= len(value) <= 100
+        and re.fullmatch(r"[A-Za-z0-9+/_=\-]+", value) is not None
+        and bool(has_digit)
+        and re.search(r"[a-z]", value) is not None
+        and re.search(r"[A-Z]", value) is not None
+        and entropy(value) >= 4.2
+    )
+
+
+# --------------------------------------------------------------------------
+# Scanning a line
+# --------------------------------------------------------------------------
+
+
+class Match(NamedTuple):
+    rule: str
+    secret: str
+    start: int
+    end: int
+    visible: int = 0
+
+    @property
+    def masked(self) -> str:
+        # Fixed width: the length of a password is a hint too.
+        return self.secret[: self.visible] + "*" * 12
+
+
+def _known_formats(line: str) -> Iterator[Match]:
+    for rule in RULES:
+        for m in rule.pattern.finditer(line):
+            group = 1 if rule.pattern.groups else 0
+            secret = m.group(group)
+            if rule.id != "private-key" and (PLACEHOLDER.search(secret) or entropy(secret) < 2.5):
+                continue
+            yield Match(rule.id, secret, m.start(group), m.end(group), rule.visible)
+    for m in URL_PASSWORD.finditer(line):
+        user, password = m.groups()
+        if (
+            password.lower() not in DEV_PASSWORDS
+            and password != user
+            and not password.startswith("$")
+            and not PLACEHOLDER.search(password)
+            and not GENERIC_PLACEHOLDER.search(password)
+        ):
+            yield Match("url-password", password, m.start(2), m.end(2))
+    for m in AUTH_HEADER.finditer(line):
+        if is_suspicious(m.group(1), "secret"):
+            yield Match("auth-header", m.group(1), m.start(1), m.end(1))
+
+
+def _high_entropy(line: str, path: str) -> Iterator[Match]:
+    is_config = CONFIG_FILE.search(path) is not None
+    for m in ASSIGNMENT.finditer(line):
+        name, operator = m.groups()
+        strength = classify(name)
+        is_call = operator in ("(", ",")
+        value = QUOTED_VALUE.match(line, m.end()) if strength != "none" else None
+        if value:
+            start, end = value.span(2)
+        elif is_call:
+            continue
+        else:
+            if strength == "none":  # quoted strings are covered by LONE_STRING
+                pattern = TOKEN_VALUE
+            else:
+                pattern = CONFIG_VALUE if is_config else BARE_VALUE
+            value = pattern.match(line, m.end())
+            if not value:
+                continue
+            start, end = value.span(1)
+        text = line[start:end].rstrip(",;")
+        if strength == "password" and is_call:
+            strength = "secret"
+        if strength == "none" and HASH_LABEL.search(name):
+            continue
+        if is_suspicious(text, strength):
+            rule = "high-entropy-string" if strength == "none" else "secret-assignment"
+            yield Match(rule, text, start, start + len(text))
+    for m in LONE_STRING.finditer(line):
+        if HASH_LABEL.search(line, max(0, m.start() - 40), m.start()):
+            continue
+        if is_suspicious(m.group(2), "none"):
+            yield Match("high-entropy-string", m.group(2), m.start(2), m.end(2))
+
+
+def scan_line(line: str, path: str = "") -> list[Match]:
+    """Return the secrets in one line. Overlapping matches are reported once."""
+    if INLINE_IGNORE.search(line):
+        return []
+    kept: list[Match] = []
+
+    def add(matches: Iterable[Match]) -> None:
+        for m in matches:
+            if all(m.end <= k.start or m.start >= k.end for k in kept):
+                kept.append(m)
+
+    add(_known_formats(line))
+    if not NO_ENTROPY_FILE.search(path):
+        add(_high_entropy(line, path))
+    return sorted(kept, key=lambda m: m.start)
+
+
+# --------------------------------------------------------------------------
+# Reading changes from Git
+# --------------------------------------------------------------------------
+
+
+class AddedLine(NamedTuple):
+    commit: Optional[str]
+    path: str
+    number: int
+    text: str
+
+
+def git(*args: str) -> str:
+    result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise ScanError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
+    return os.fsdecode(result.stdout).rstrip("\n")
+
+
+def resolve(rev: str) -> str:
+    try:
+        return git("rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^{commit}")
+    except ScanError:
+        raise ScanError(f"commit {rev!r} is not in this clone") from None
+
+
+# Every option that a user's Git config could use to change the diff format is
+# set here. --text makes .gitattributes unable to hide a file from the scan.
+# One line of context, not zero: with zero, Git writes corrupt hunk sizes
+# (2**64 - 1) for merges that only delete lines.
+DIFF_OPTIONS = [
+    "--patch", "--unified=1", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+    "--no-renames", "--no-relative", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+]  # fmt: skip
+
+
+def staged_lines() -> Iterator[AddedLine]:
+    return _run_diff(["diff", "--cached", *DIFF_OPTIONS])
+
+
+def commit_lines(*revisions: str) -> Iterator[AddedLine]:
+    """Added lines of every commit, not of the net diff.
+
+    A secret that one commit adds and the next removes is still in history.
+    For merges, `-c` shows what the merge itself added, not what it brought in.
+    """
+    return _run_diff(
+        ["-c", "log.showRoot=true", "log", "--reverse", "--format=commit %H",
+         "--no-show-signature", "-c", *DIFF_OPTIONS, *revisions, "--"]
+    )  # fmt: skip
+
+
+def _run_diff(args: list[str]) -> Iterator[AddedLine]:
+    process = subprocess.Popen(
+        ["git", "-c", "core.quotePath=false", *args], stdout=subprocess.PIPE
+    )
+    assert process.stdout
+    with process.stdout:
+        yield from parse_diff(process.stdout)
+    if process.wait():
+        raise ScanError(f"git exited with status {process.returncode}")
+
+
+HUNK = re.compile(rb"^(@@+) ((?:-\d+(?:,\d+)? )+)\+(\d+)(?:,(\d+))? @@+")
+
+
+def parse_diff(stream: Iterable[bytes]) -> Iterator[AddedLine]:
+    """Yield added lines from a Git patch, including combined (merge) patches.
+
+    Hunk sizes are tracked, so that file content which imitates a diff header
+    (an added line `++ b/x` shows as `+++ b/x`) is not mistaken for one.
+    If the sizes do not add up, the scan fails instead of skipping the rest.
+    """
+    commit: Optional[str] = None
+    path = ""
+    binary = utf16 = False
+    old: list[int] = []  # lines left in the hunk, for each parent
+    new = number = 0
+
+    for raw in stream:
+        raw = raw[:-1] if raw.endswith(b"\n") else raw
+
+        if new or any(old):
+            if raw.startswith(b"\\"):  # "\ No newline at end of file"
+                continue
+            if raw[:1] not in (b"+", b"-", b" ", b""):
+                raise ScanError(f"could not parse the diff of {path!r} in commit {commit}")
+            width = len(old)
+            marks, content = raw[:width].ljust(width), raw[width:]
+            if b"-" in marks:
+                old = [n - (c == ord("-")) for n, c in zip(old, marks)]
+                continue
+            old = [n - (c == ord(" ")) for n, c in zip(old, marks)]
+            new -= 1
+            number += 1
+            if marks != b"+" * width:  # already present in a parent
+                continue
+            if number == 1 and content[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                utf16 = True  # e.g. a .env file written by PowerShell
+            if utf16:
+                content = content.replace(b"\0", b"")
+            elif b"\0" in content:
+                binary = True
+            if not binary:
+                yield AddedLine(commit, path, number, content.decode("utf-8", "replace"))
+            continue
+
+        hunk = HUNK.match(raw)
+        if hunk:
+            sizes = re.findall(rb"-\d+(?:,(\d+))?", hunk[2])
+            old = [int(size) if size else 1 for size in sizes]
+            new = int(hunk[4]) if hunk[4] else 1
+            number = int(hunk[3]) - 1
+        elif raw.startswith(b"commit "):
+            commit = raw[7:].decode()
+        elif raw.startswith(b"diff --"):
+            path, binary, utf16 = "", False, False
+        elif raw.startswith(b"+++ "):
+            path = _decode_path(raw[4:])
+
+    if new or any(old):
+        raise ScanError(f"the diff ended inside {path!r}")
+
+
+def _decode_path(raw: bytes) -> str:
+    raw = raw.rstrip(b"\t")  # Git adds a tab after names that contain spaces
+    if raw.startswith(b'"'):
+        escapes = {b"n": b"\n", b"t": b"\t", b"r": b"\r", b"a": b"\a", b"b": b"\b", b"f": b"\f", b"v": b"\v"}
+        raw = re.sub(
+            rb"\\([0-7]{3}|.)",
+            lambda m: bytes([int(m[1], 8)]) if len(m[1]) == 3 else escapes.get(m[1], m[1]),
+            raw[1:-1],
+        )
+    return raw[2:].decode("utf-8", "replace")
+
+
+# --------------------------------------------------------------------------
+# Allowlist
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Allowlist:
+    """Entries of the .secretsignore file, one `kind: value` per line."""
+
+    paths: list[str] = field(default_factory=list)
+    values: list[re.Pattern] = field(default_factory=list)
+    findings: set[str] = field(default_factory=set)
+
+    @classmethod
+    def load(cls, file: Path) -> "Allowlist":
+        allow = cls()
+        if not file.exists():
+            return allow
+        for number, line in enumerate(file.read_text("utf-8").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            kind, _, value = (part.strip() for part in line.partition(":"))
+            where = f"{file.name}:{number}"
+            if not value:
+                raise ScanError(f"{where}: expected `path:`, `value:` or `finding:` and a value")
+            if kind == "path":
+                allow.paths.append(value)
+            elif kind == "value":
+                try:
+                    allow.values.append(re.compile(value))
+                except re.error as e:
+                    raise ScanError(f"{where}: invalid regular expression: {e}") from None
+            elif kind == "finding":
+                allow.findings.add(value)
+            else:
+                raise ScanError(f"{where}: unknown entry {kind!r}")
+        return allow
+
+    def allows_path(self, path: str) -> bool:
+        return any(fnmatchcase(path, pattern) for pattern in self.paths)
+
+    def allows_value(self, secret: str) -> bool:
+        return any(pattern.fullmatch(secret) for pattern in self.values)
+
+
+# --------------------------------------------------------------------------
+# Scanning and reporting
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Finding:
+    line: AddedLine
+    match: Match
+
+    @property
+    def id(self) -> Optional[str]:
+        """Names a finding in a commit. Contains nothing derived from the secret."""
+        if self.line.commit is None:
+            return None
+        return f"{self.line.commit}:{self.line.path}:{self.match.rule}:{self.line.number}"
+
+
+def scan(lines: Iterable[AddedLine], allow: Allowlist) -> list[Finding]:
+    findings = []
+    seen = set()
+    for line in lines:
+        if allow.allows_path(line.path):
+            continue
+        for match in scan_line(line.text, line.path):
+            if allow.allows_value(match.secret):
+                continue
+            finding = Finding(line, match)
+            # In history, report a secret where it first appeared in the file.
+            key = (line.path, match.rule, match.secret, None if line.commit else line.number)
+            if key in seen:
+                continue
+            seen.add(key)
+            if finding.id not in allow.findings:
+                findings.append(finding)
+    return findings
+
+
+def printable(s: str) -> str:
+    """File names may contain control characters; do not send them to a terminal."""
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+
+def _annotation(finding: Finding) -> str:
+    def escape(s: str) -> str:
+        for char in "%\r\n:,":
+            s = s.replace(char, f"%{ord(char):02X}")
+        return s
+
+    message = f"Possible secret ({finding.match.rule}) in commit {(finding.line.commit or '')[:12]}"
+    return (
+        f"::error file={escape(finding.line.path)},line={finding.line.number},"
+        f"title=Secret found::{escape(message)}"
+    )
+
+
+def report(findings: list[Finding], annotate: bool) -> int:
+    if not findings:
+        print("secret-scanner: no secrets found")
+        return 0
+    for f in findings:
+        place = f"{printable(f.line.path)}:{f.line.number}"
+        print(f"BLOCKED  {place}  {f.match.rule}  {printable(f.match.masked)}")
+        if f.id:
+            print(f"         finding: {printable(f.id)}")
+        if annotate:
+            print(_annotation(f))
+    print(f"\n{len(findings)} possible secret(s) found.")
+    if findings[0].line.commit:
+        print(
+            "These are already in Git history. Revoke and replace each real one: deleting the\n"
+            "line does not help, because anyone with the repository can still read the commit.\n"
+            f"For a false positive, add its `finding:` line to {IGNORE_FILE}."
+        )
+    else:
+        print(
+            "Move each real one to an environment variable or a secret manager, then stage again.\n"
+            f"For a false positive, end the line with `# scanner: ignore` or use {IGNORE_FILE}."
+        )
+    return 1
+
+
+# --------------------------------------------------------------------------
+# GitHub Actions
+# --------------------------------------------------------------------------
+
+
+def _has_commit(rev: str) -> bool:
+    try:
+        resolve(rev)
+        return True
+    except ScanError:
+        return False
+
+
+def ci_revisions(event_name: str, event: dict) -> list[str]:
+    """Choose the `git log` revisions to scan for a GitHub event."""
+    if git("rev-parse", "--is-shallow-repository") == "true":
+        raise ScanError("this is a shallow clone; set `fetch-depth: 0` on actions/checkout")
+
+    if event_name in ("pull_request", "pull_request_target"):
+        pull = event["pull_request"]
+        return [resolve(pull["head"]["sha"]), "^" + resolve(pull["base"]["sha"])]
+    if event_name == "merge_group":
+        group = event["merge_group"]
+        return [resolve(group["head_sha"]), "^" + resolve(group["base_sha"])]
+    if event_name == "push":
+        if event.get("deleted"):
+            return []
+        head = resolve(event["after"])
+        before = event["before"]
+        if before.strip("0") and _has_commit(before):
+            return [head, "^" + resolve(before)]
+        # A new branch or tag, or a force push whose old commit is gone.
+        default = event["repository"]["default_branch"]
+        remote = f"refs/remotes/origin/{default}"
+        if event["ref"] != f"refs/heads/{default}" and _has_commit(remote):
+            return [head, "^" + resolve(remote)]
+        return [head]
+    return [resolve("HEAD")]  # manual and scheduled runs scan everything
+
+
+def ci_lines() -> Iterator[AddedLine]:
+    try:
+        event_name = os.environ["GITHUB_EVENT_NAME"]
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text("utf-8"))
+        revisions = ci_revisions(event_name, event)
+    except KeyError as e:
+        raise ScanError(f"`ci` must run in GitHub Actions; missing {e}") from None
+    return commit_lines(*revisions) if revisions else iter(())
+
+
+# --------------------------------------------------------------------------
+# Hook installation
+# --------------------------------------------------------------------------
+
+HOOK_MARKER = "# installed by secret-scanner"
+HOOK = f"""#!/bin/sh
+{HOOK_MARKER}
+exec python3 -I "$(dirname "$0")/secret_scanner.py" staged
+"""
+
+
+def install(root: Path) -> int:
+    hooks = (Path.cwd() / git("rev-parse", "--git-path", "hooks")).resolve()
+    git_dir = (Path.cwd() / git("rev-parse", "--git-common-dir")).resolve()
+    if root.resolve() not in hooks.parents and git_dir not in hooks.parents:
+        raise ScanError(f"core.hooksPath is shared with other repositories ({hooks}); not changing it")
+    hook = hooks / "pre-commit"
+    if hook.is_symlink() or (hook.exists() and HOOK_MARKER not in hook.read_text(errors="replace")):
+        raise ScanError(
+            f"{hook} already exists. Add this line to it instead:\n"
+            f'  python3 -I "{Path(__file__).resolve()}" staged || exit 1'
+        )
+    hooks.mkdir(parents=True, exist_ok=True)
+    # A copy, so the hook keeps working if this checkout moves or is deleted.
+    target = hooks / "secret_scanner.py"
+    if target != Path(__file__).resolve():
+        shutil.copyfile(__file__, target)
+    hook.write_text(HOOK)
+    hook.chmod(0o755)
+    print(f"Installed {hook}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="secret_scanner.py", description="Find secrets in Git changes.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("staged", help="scan staged changes")
+    range_parser = commands.add_parser("range", help="scan every commit in BASE..HEAD")
+    range_parser.add_argument("base")
+    range_parser.add_argument("head")
+    history = commands.add_parser("history", help="scan every commit reachable from REV")
+    history.add_argument("rev", nargs="?", default="HEAD")
+    commands.add_parser("ci", help="scan the commits of the current GitHub event")
+    commands.add_parser("install", help="install the pre-commit hook in this repository")
+    args = parser.parse_args(argv)
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    try:
+        root = Path(git("rev-parse", "--show-toplevel"))
+        if args.command == "install":
+            return install(root)
+        allow = Allowlist.load(root / IGNORE_FILE)
+        if args.command == "staged":
+            lines = staged_lines()
+        elif args.command == "range":
+            lines = commit_lines(resolve(args.head), "^" + resolve(args.base))
+        elif args.command == "history":
+            lines = commit_lines(resolve(args.rev))
+        else:
+            lines = ci_lines()
+        return report(scan(lines, allow), annotate=args.command == "ci")
+    except (ScanError, OSError, ValueError) as e:
+        print(f"secret-scanner: error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
