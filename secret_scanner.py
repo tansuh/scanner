@@ -521,7 +521,9 @@ def scan(lines: Iterable[AddedLine], allow: Allowlist) -> list[Finding]:
                 continue
             finding = Finding(line, match)
             # In history, report a secret where it first appeared in the file.
-            key = (line.path, match.rule, match.secret, None if line.commit else line.number)
+            # Private keys all share one header, so its text does not identify a key.
+            once = line.commit and match.rule != "private-key"
+            key = (line.path, match.rule, match.secret, None if once else (line.commit, line.number))
             if key in seen:
                 continue
             seen.add(key)

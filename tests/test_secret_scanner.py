@@ -287,6 +287,14 @@ class History(RepoTest):
         self.assertIn("1 possible secret", out)
         self.scan("range", added, head, status=0)
 
+    def test_replaced_private_key(self):
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+        first = self.commit("k.pem", header + R + "\n")
+        self.commit("k.pem", "")
+        self.commit(".secretsignore", f"finding: {first}:k.pem:private-key:1\n")
+        second = self.commit("k.pem", header + R[::-1] + "\n")
+        self.assertIn(f"{second}:k.pem:private-key:1", self.scan("history", status=1))
+
     def test_merges(self):
         base = self.commit("a.py", "one\n")
         self.git("checkout", "-qb", "side")
