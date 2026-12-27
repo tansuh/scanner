@@ -67,9 +67,10 @@ Deleting the line is not enough.
 
 ## What it finds
 
-- **Known formats** (regex): AWS, GitHub, GitLab, Slack, Stripe, Google, Anthropic, OpenAI,
-  Hugging Face, npm, PyPI, SendGrid, DigitalOcean and Shopify keys, JWTs, private keys,
-  passwords in URLs, and `Bearer`/`Basic` headers.
+- **Known formats** (regex): AWS, GitHub, GitLab, Slack, Discord, Telegram, Stripe, Shopify,
+  Google API, Anthropic, OpenAI, OpenRouter, Hugging Face, Databricks, npm, PyPI, SendGrid,
+  DigitalOcean, Vault and Postman keys, age and PEM private keys, JWTs, passwords in URLs, and
+  `Bearer`/`Basic` headers.
 - **Everything else** (entropy): random-looking values. The variable name sets how strict the
   check is. `api_key = "…"` needs little evidence; a value with an ordinary name must be long
   and very random. Git hashes, UUIDs, checksums, placeholders and identifiers are filtered out.

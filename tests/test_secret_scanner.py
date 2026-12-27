@@ -31,6 +31,14 @@ class KnownFormats(unittest.TestCase):
             "github-token": GITHUB,
             "github-fine-grained-token": "github" + "_pat_" + (R + R)[:70],
             "gitlab-token": "glpat" + "-" + R[:20],
+            "stripe-webhook-secret": "whsec" + "_" + R[:32],
+            "vault-token": "hvs" + "." + R[:24],
+            "openrouter-key": "sk-" + "or-v1-" + HEX + HEX[::-1],
+            "databricks-token": "dapi" + HEX,
+            "telegram-bot-token": "110201543" + ":AA" + R[:33],
+            "discord-webhook": "https://discord" + ".com/api/webhooks/123456789012345678/" + (R + R)[:68],
+            "postman-key": "PMAK" + "-" + HEX[:24] + "-" + (HEX + HEX)[:34],
+            "age-secret-key": "AGE-SECRET" + "-KEY-1" + (R + R).upper()[:58],
             "slack-token": "xoxb" + "-123456789012-" + R[:24],
             "slack-webhook": "https://hooks.slack" + ".com/services/T0A1B2C3D/B0A1B2C3D/" + R[:24],
             "stripe-key": "sk" + "_live_" + R[:24],
@@ -53,6 +61,15 @@ class KnownFormats(unittest.TestCase):
                 self.assertIn(rule, rules(f'token = "{secret}'))
                 # Known formats are checked even in generated files.
                 self.assertEqual(rules(secret, "dist/app.min.js"), [rule])
+
+    def test_other_prefixes_of_the_same_service(self):
+        for secret, rule in {
+            "glrt" + "-" + R[:20]: "gitlab-token",
+            "gldt" + "-" + R[:20]: "gitlab-token",
+            "glptt" + "-" + R[:40]: "gitlab-token",
+            "AGE-SECRET" + "-KEY-PQ-1" + (R + R).upper()[:58]: "age-secret-key",
+        }.items():
+            self.assertEqual(rules(secret), [rule])
 
     def test_url_password(self):
         url = "postgres://app:%s@db.internal/main"
