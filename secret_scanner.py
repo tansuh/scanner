@@ -148,7 +148,8 @@ WEAK_NAME = re.compile(r"key|auth")
 # `token_url` or `secretName` describes a secret, it does not hold one.
 BENIGN_NAME = re.compile(
     r"(?:name|id|ids|url|uri|path|file|type|count|limit|length|size|field|label|"
-    r"hash|sha|sha1|sha256|digest|checksum|expiry|tokens)$|public"
+    r"hash|sha|sha1|sha256|digest|checksum|expiry|tokens)$|public|"
+    r"(?:render|first|second|last|multi|single)[_.\-]?pass$"  # a step, not a password
 )
 
 CONFIG_FILE = re.compile(
@@ -581,6 +582,8 @@ class Allowlist:
         is_staged = git("ls-files", "--", f":/{IGNORE_FILE}")
         if not is_staged and (root / IGNORE_FILE).exists():
             print(f"secret-scanner: note: {IGNORE_FILE} is not staged, so it is not used")
+        elif git("diff", "--name-only", "--", f":/{IGNORE_FILE}"):
+            print(f"secret-scanner: note: {IGNORE_FILE} has unstaged changes, which are not used")
         return cls.parse(git_bytes("cat-file", "blob", f":{IGNORE_FILE}") if is_staged else b"")
 
     def allows_path(self, path: str) -> bool:
@@ -633,6 +636,39 @@ def scan(lines: Iterable[AddedLine], allow: Allowlist, coverage: Coverage) -> li
             else:
                 findings.append(finding)
     return findings
+
+
+def _heads_being_merged() -> list[str]:
+    """Git names them in the environment of pre-merge-commit, and in MERGE_HEAD for pre-commit."""
+    heads = [name[len("GITHEAD_") :] for name in os.environ if name.startswith("GITHEAD_")]
+    merge_head = Path(git("rev-parse", "--git-path", "MERGE_HEAD"))
+    if merge_head.exists():
+        heads += merge_head.read_text().split()
+    return [resolve(head) for head in heads]
+
+
+def _identity(finding: Finding) -> tuple:
+    # Private keys all share one header, so the line number has to tell them apart.
+    number = finding.line.number if finding.match.rule == "private-key" else None
+    return (finding.line.path, finding.match.rule, finding.match.secret, number)
+
+
+def drop_allowed_in_merge(findings: list[Finding], allow: Allowlist, coverage: Coverage) -> list[Finding]:
+    """Apply `finding:` entries to a merge, whose staged lines do not name the commit they came from."""
+    if not findings or not allow.findings:
+        return findings
+    heads = _heads_being_merged()
+    if not heads:
+        return findings
+    # Compare against every incoming finding, so leave the `finding:` entries out.
+    others = Allowlist(paths=allow.paths, values=allow.values)
+    incoming = scan(commit_lines(Coverage(), *heads, "^" + resolve("HEAD")), others, Coverage())
+    allowed = {_identity(f) for f in incoming if f.id in allow.findings}
+    # Two private keys can look the same here. If one of them is not allowed, block.
+    allowed -= {_identity(f) for f in incoming if f.id not in allow.findings}
+    kept = [f for f in findings if _identity(f) not in allowed]
+    coverage.ignored_findings += len(findings) - len(kept)
+    return kept
 
 
 def printable(s: str) -> str:
@@ -756,6 +792,8 @@ def ci_lines(coverage: Coverage) -> Iterator[AddedLine]:
         revisions = ci_revisions(event_name, event)
     except KeyError as e:
         raise ScanError(f"the {event_name} event has no {e} field") from None
+    except (AttributeError, TypeError):
+        raise ScanError(f"the {event_name} event payload does not have the expected structure") from None
     return commit_lines(coverage, *revisions) if revisions else iter(())
 
 
@@ -834,6 +872,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             lines = ci_lines(coverage)
         findings = scan(lines, allow, coverage)
+        if args.command == "staged":
+            findings = drop_allowed_in_merge(findings, allow, coverage)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if args.command == "ci" and summary:
             write_summary(summary, findings, coverage)

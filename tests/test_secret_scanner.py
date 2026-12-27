@@ -171,6 +171,10 @@ class Entropy(unittest.TestCase):
         for name in ("bypass", "compass", "TRESPASS", "pass_count", "passenger"):
             self.assertEqual(rules(f"{name}=hunter2024", ".env"), [], name)
 
+    def test_pass_that_means_a_step(self):
+        for name in ("render_pass", "first_pass", "second_pass", "last_pass", "multi_pass", "singlePass"):
+            self.assertEqual(rules(f'{name} = "shadow_pass2"'), [], name)
+
     def test_no_telling_name(self):
         self.assertEqual(rules(f'x = "{R[:32]}"'), ["high-entropy-string"])
         self.assertEqual(rules(f'x = "{R[:32]}"', "yarn.lock"), [])
@@ -317,6 +321,22 @@ class Staged(RepoTest):
         self.write("a.py", AWS)
         self.scan("staged", status=1)
 
+    def test_renamed_file_is_scanned_again(self):
+        self.commit("old.py", AWS)
+        self.git("mv", "old.py", "new.py")
+        self.assertIn("new.py:1", self.scan("staged", status=1))
+
+    def test_textconv_cannot_hide_a_file(self):
+        self.git("config", "diff.hide.textconv", "true")  # `true` prints nothing
+        self.write(".gitattributes", "*.py diff=hide\n")
+        self.write("a.py", AWS)
+        self.scan("staged", status=1)
+
+    def test_nuls_on_both_sides_are_not_utf16(self):
+        self.assertTrue(s._is_utf16("key=1".encode("utf-16-le")))
+        self.assertTrue(s._is_utf16("key=1".encode("utf-16-be")))
+        self.assertFalse(s._is_utf16(b"\0\0a\0\0b\0\0"))
+
     def test_content_that_imitates_a_diff_header(self):
         self.write("real.txt", f"++ b/fake.txt\n@@ -0,0 +1 @@\n{AWS}\n")
         self.assertIn("real.txt:3", self.scan("staged", status=1))
@@ -397,6 +417,18 @@ class Ignoring(RepoTest):
         self.assertNotIn("is not staged", self.scan("staged", status=0))
         (self.root / ".secretsignore").write_text("")
         self.scan("staged", status=0)
+
+    def test_staged_allowlist_is_found_from_a_subdirectory(self):
+        self.write("sub/a.py", AWS)
+        self.write(".secretsignore", "path: sub/*\n")
+        self.scan("staged", status=0, cwd=self.root / "sub")
+
+    def test_unstaged_allowlist_edits_are_mentioned(self):
+        self.commit(".secretsignore", "# nothing yet\n")
+        self.write("a.py", AWS)
+        self.assertNotIn("note:", self.scan("staged", status=1))
+        (self.root / ".secretsignore").write_text("path: a.py\n")
+        self.assertIn("note: .secretsignore has unstaged changes", self.scan("staged", status=1))
 
     def test_mistakes_are_errors(self):
         for text in ("tests/*", "paths: tests/*", "value: (", "path:"):
@@ -490,6 +522,71 @@ class History(RepoTest):
         self.scan("range", "nope", "HEAD", status=2)
         self.scan("history", "--", "--output=pwned", status=2)
         self.assertFalse((self.root / "pwned").exists())
+
+
+class MergeWithAllowedFindings(RepoTest):
+    def start(self, content=AWS, rule="aws-access-key", allow=True):
+        """Leave `feat` checked out, with a finding on `main` that is not in `feat`."""
+        self.commit("shared.txt", "one\n")
+        self.git("checkout", "-qb", "feat")
+        self.commit("feat.txt")  # otherwise Git fast-forwards and runs no hook
+        self.git("checkout", "-q", "main")
+        sha = self.commit("old.pem", content)
+        if allow:
+            self.commit(".secretsignore", f"finding: {sha}:old.pem:{rule}:1\n")
+        self.commit("shared.txt", "main\n")
+
+    def merge(self):
+        self.git("checkout", "-q", "feat")
+        self.scan("install", status=0)
+        r = self.git("merge", "--no-edit", "main", check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def finish_conflict(self, resolution):
+        self.write("shared.txt", resolution)
+        r = self.git("commit", "--no-edit", check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def conflict(self):
+        self.git("checkout", "-q", "feat")
+        self.commit("shared.txt", "feat\n")
+        status, output = self.merge()
+        self.assertIn("CONFLICT", output)
+
+    def test_clean_merge(self):
+        self.start()
+        status, output = self.merge()
+        self.assertEqual(status, 0, output)
+        self.assertIn("ignored by .secretsignore: 1 finding", output)
+
+    def test_merge_with_a_conflict(self):
+        self.start()
+        self.conflict()
+        status, output = self.finish_conflict("both\n")
+        self.assertEqual(status, 0, output)
+
+    def test_secret_added_while_resolving_a_conflict(self):
+        self.start()
+        self.conflict()
+        status, output = self.finish_conflict(f"{GITHUB}\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  shared.txt:1", output)
+        self.assertNotIn("BLOCKED  old.pem", output)
+
+    def test_finding_that_is_not_allowed(self):
+        self.start(allow=False)
+        status, output = self.merge()
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  old.pem:1", output)
+
+    def test_allowed_private_key_replaced_by_another(self):
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+        self.start(header + R + "\n", "private-key")
+        self.commit("old.pem", "")
+        self.commit("old.pem", header + R[::-1] + "\n")
+        status, output = self.merge()
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  old.pem:1", output)
 
 
 class Ci(RepoTest):
@@ -586,6 +683,17 @@ class Ci(RepoTest):
     def test_outside_actions(self):
         self.scan("ci", status=2)
 
+    def test_event_with_an_unexpected_structure(self):
+        self.commit()
+        for name, event in (
+            ("pull_request", {"pull_request": None}),
+            ("pull_request", []),
+            ("push", []),
+            ("push", {"after": "HEAD", "before": None}),
+        ):
+            with self.subTest(f"{name}: {event}"):
+                self.assertIn("expected structure", self.ci(name, event, 2))
+
     def test_bad_event_payload(self):
         self.commit()
         out = self.ci("push", {"ref": "refs/heads/main"}, 2)
@@ -619,6 +727,16 @@ class Install(RepoTest):
         self.assertIn("BLOCKED  a.py:1", r.stdout + r.stderr)
         self.write("a.py", "ok = True\n")
         self.git("commit", "-m", "x")
+
+    def test_hook_ignores_python_environment_variables(self):
+        self.scan("install", status=0)
+        hostile = self.root.parent / "hostile"
+        hostile.mkdir()
+        (hostile / "json.py").write_text("raise SystemExit('hostile module imported')")
+        self.env["PYTHONPATH"] = str(hostile)
+        self.write("a.py", "ok = True\n")
+        r = self.git("commit", "-m", "x", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_hook_blocks_a_clean_merge(self):
         self.commit("a.py", "ok = True\n")
