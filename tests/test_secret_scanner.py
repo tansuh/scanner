@@ -502,8 +502,10 @@ class Ci(RepoTest):
         old = self.commit("old.py", AWS)
         clean = self.commit()
         bad = self.commit("a,b.py", GITHUB)
+
         def pull(base, head):
             return {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+
         self.ci("pull_request", pull(old, clean), 0)
         out = self.ci("pull_request", pull(old, bad), 1)
         self.assertIn("::error file=a%2Cb.py,line=1,", out)
@@ -538,8 +540,10 @@ class Ci(RepoTest):
     def test_merge_group(self):
         base = self.commit()
         head = self.commit("a.py", AWS)
+
         def group(base, head):
             return {"merge_group": {"base_sha": base, "head_sha": head}}
+
         self.assertIn(head, self.ci("merge_group", group(base, head), 1))
         self.ci("merge_group", group(head, self.commit()), 0)
 

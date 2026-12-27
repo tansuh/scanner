@@ -169,9 +169,7 @@ NO_ENTROPY_FILE = re.compile(
 # --------------------------------------------------------------------------
 
 INLINE_IGNORE = re.compile(r"(?:#|//|/\*|<!--|--|;)\s*scanner:\s*ignore\s*(?:\*/\}?|-->)?\s*$", re.I)
-PLACEHOLDER = re.compile(
-    r"example|placeholder|redacted|change[_\-]?me|your[_\-]|x{4}|\*{4}|\.{3}|^<.*>$", re.I
-)
+PLACEHOLDER = re.compile(r"example|placeholder|redacted|change[_\-]?me|your[_\-]|x{4}|\*{4}|\.{3}|^<.*>$", re.I)
 GENERIC_PLACEHOLDER = re.compile(
     r"dummy|fake|sample|replace[_\-]?(?:me|this|with)|insert[_\-]|todo|"
     r"\$\{|\$\(|\{\{|#\{|%\(|<%|\{\w*\}|^\$\w+$|^%\w+%$|^\w+://|"
@@ -649,10 +647,7 @@ def _annotation(finding: Finding) -> str:
         return s
 
     message = f"Possible secret ({finding.match.rule}) in commit {(finding.line.commit or '')[:12]}"
-    return (
-        f"::error file={escape(finding.line.path)},line={finding.line.number},"
-        f"title=Secret found::{escape(message)}"
-    )
+    return f"::error file={escape(finding.line.path)},line={finding.line.number},title=Secret found::{escape(message)}"
 
 
 def blocked_label() -> str:
