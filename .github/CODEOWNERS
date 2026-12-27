@@ -2,3 +2,4 @@
 /.secretsignore @tansuh
 /.github/ @tansuh
 /action.yml @tansuh
+/secret_scanner.py @tansuh
