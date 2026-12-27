@@ -116,8 +116,13 @@ Exit status: `0` clean, `1` secrets found, `2` the scan could not run.
 
 - It guards against accidents, not against someone hiding a secret on purpose. A pull request
   can add its own ignore rules, so review changes to `.secretsignore`.
-- It misses unquoted passwords in source code, passwords made only of letters, secrets split
-  over several lines, and secrets inside binary or compressed files.
+- It does not read commit messages, or the contents of binary and compressed files.
+- It misses these passwords and tokens, unless they have a known format:
+  - shorter than 8 characters, made only of letters, or containing spaces
+  - without quotes in source code, or without `=` on a command line (`--password hunter2`)
+  - used as a fallback: `os.getenv("P") or "hunter2"`
+  - where the name and the value are apart: Kubernetes `name:`/`value:` pairs,
+    `<add key="ApiKey" value="…"/>`, or secrets split over several lines
 - It does not check whether a key is still active.
 
 ## Development
