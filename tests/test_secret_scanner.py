@@ -369,6 +369,11 @@ class Ignoring(RepoTest):
             self.write(".secretsignore", text)
             self.assertIn(".secretsignore:1", self.scan("staged", status=2))
 
+    def test_allowlist_saved_with_a_byte_order_mark(self):
+        self.write("a.py", AWS)
+        self.write(".secretsignore", b"\xef\xbb\xbfpath: a.py\r\n")
+        self.scan("staged", status=0)
+
     def test_finding_id(self):
         sha = self.commit("a.py", AWS)
         finding = f"{sha}:a.py:aws-access-key:1"
@@ -434,9 +439,9 @@ class History(RepoTest):
 
 
 class Ci(RepoTest):
-    def ci(self, name, event, status):
+    def ci(self, name, event, status, raw=False):
         path = self.root.parent / "event.json"
-        path.write_text(json.dumps(event))
+        path.write_text(event if raw else json.dumps(event))
         env = {"GITHUB_EVENT_NAME": name, "GITHUB_EVENT_PATH": str(path)}
         return self.scan("ci", status=status, env=env)
 
@@ -495,6 +500,13 @@ class Ci(RepoTest):
 
     def test_outside_actions(self):
         self.scan("ci", status=2)
+
+    def test_bad_event_payload(self):
+        self.commit()
+        out = self.ci("push", {"ref": "refs/heads/main"}, 2)
+        self.assertIn("the push event has no 'after' field", out)
+        self.assertNotIn("must run in GitHub Actions", out)
+        self.assertIn("not valid JSON", self.ci("push", "{", 2, raw=True))
 
 
 class Install(RepoTest):

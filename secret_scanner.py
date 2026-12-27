@@ -532,7 +532,7 @@ class Allowlist:
     @classmethod
     def parse(cls, content: bytes) -> "Allowlist":
         allow = cls()
-        for number, line in enumerate(content.decode("utf-8").splitlines(), 1):
+        for number, line in enumerate(content.decode("utf-8-sig").splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -707,10 +707,17 @@ def ci_revisions(event_name: str, event: dict) -> list[str]:
 def ci_lines(coverage: Coverage) -> Iterator[AddedLine]:
     try:
         event_name = os.environ["GITHUB_EVENT_NAME"]
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text("utf-8"))
+        event_path = os.environ["GITHUB_EVENT_PATH"]
+    except KeyError as e:
+        raise ScanError(f"`ci` must run in GitHub Actions; {e} is not set") from None
+    try:
+        event = json.loads(Path(event_path).read_text("utf-8"))
+    except ValueError as e:
+        raise ScanError(f"the event payload is not valid JSON: {e}") from None
+    try:
         revisions = ci_revisions(event_name, event)
     except KeyError as e:
-        raise ScanError(f"`ci` must run in GitHub Actions; missing {e}") from None
+        raise ScanError(f"the {event_name} event has no {e} field") from None
     return commit_lines(coverage, *revisions) if revisions else iter(())
 
 
