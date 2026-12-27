@@ -148,7 +148,8 @@ WEAK_NAME = re.compile(r"key|auth")
 # `token_url` or `secretName` describes a secret, it does not hold one.
 BENIGN_NAME = re.compile(
     r"(?:name|id|ids|url|uri|path|file|type|count|limit|length|size|field|label|"
-    r"hash|sha|sha1|sha256|digest|checksum|expiry|tokens)$|public"
+    r"hash|sha|sha1|sha256|digest|checksum|expiry|tokens)$|public|"
+    r"(?:render|first|second|last|multi|single)[_.\-]?pass$"  # a step, not a password
 )
 
 CONFIG_FILE = re.compile(

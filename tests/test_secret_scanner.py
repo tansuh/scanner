@@ -171,6 +171,10 @@ class Entropy(unittest.TestCase):
         for name in ("bypass", "compass", "TRESPASS", "pass_count", "passenger"):
             self.assertEqual(rules(f"{name}=hunter2024", ".env"), [], name)
 
+    def test_pass_that_means_a_step(self):
+        for name in ("render_pass", "first_pass", "second_pass", "last_pass", "multi_pass", "singlePass"):
+            self.assertEqual(rules(f'{name} = "shadow_pass2"'), [], name)
+
     def test_no_telling_name(self):
         self.assertEqual(rules(f'x = "{R[:32]}"'), ["high-entropy-string"])
         self.assertEqual(rules(f'x = "{R[:32]}"', "yarn.lock"), [])
