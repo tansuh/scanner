@@ -130,8 +130,9 @@ BENIGN_NAME = re.compile(
 )
 
 CONFIG_FILE = re.compile(
-    r"(?:^|/)(?:[^/]*\.env(?:\.[^/]*)?|\.(?:npmrc|pypirc|netrc)|Dockerfile[^/]*|"
-    r"[^/]*\.(?:ini|cfg|conf|config|properties|ya?ml|toml|tfvars|sh|bash|zsh)|[^/.]+)$"
+    r"(?:^|/)(?:[^/]*\.env(?:rc|[.\-_][^/]*)?|\.(?:npmrc|pypirc|netrc)|Dockerfile[^/]*|"
+    r"[^/]*\.(?:ini|cfg|conf|config|properties|ya?ml|toml|tfvars|sh|bash|zsh|bat|cmd)|[^/.]+)$",
+    re.I,
 )
 # Generated files full of hashes. Known formats are still checked in them.
 NO_ENTROPY_FILE = re.compile(

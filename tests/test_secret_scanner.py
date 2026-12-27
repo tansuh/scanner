@@ -101,6 +101,13 @@ class Entropy(unittest.TestCase):
         self.assertEqual(rules("password: hunter2024", "k8s/app.yaml"), ["secret-assignment"])
         self.assertEqual(rules("password = form2.password1", "app.py"), [])
 
+    def test_config_file_names(self):
+        for path in (".env", "prod.env", ".env.local", ".env-prod", ".env_prod", ".envrc", "APP.YAML", "Dockerfile",
+                     "run.bat", "run.cmd", "a/b/settings.INI", "Makefile"):  # fmt: skip
+            self.assertEqual(rules("DB_PASSWORD=hunter2024", path), ["secret-assignment"], path)
+        for path in ("app.py", "environment.py", "src/env.js", "run.ps1"):
+            self.assertEqual(rules("DB_PASSWORD=hunter2024", path), [], path)
+
     def test_pass_names(self):
         for name in ("PASS", "DB_PASS", "SMTP_PASS", "smtp.pass", "db-pass", "dbPass", "MYSQLPASS", "adminpass"):
             self.assertEqual(rules(f"{name}=hunter2024", ".env"), ["secret-assignment"], name)
