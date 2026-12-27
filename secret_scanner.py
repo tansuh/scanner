@@ -164,7 +164,7 @@ NO_ENTROPY_FILE = re.compile(
 # False-positive filters
 # --------------------------------------------------------------------------
 
-INLINE_IGNORE = re.compile(r"(?:#|//|/\*|<!--|--|;)\s*scanner:\s*ignore\b", re.I)
+INLINE_IGNORE = re.compile(r"(?:#|//|/\*|<!--|--|;)\s*scanner:\s*ignore\s*(?:\*/\}?|-->)?\s*$", re.I)
 PLACEHOLDER = re.compile(
     r"example|placeholder|redacted|change[_\-]?me|your[_\-]|x{4}|\*{4}|\.{3}|^<.*>$", re.I
 )

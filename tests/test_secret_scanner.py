@@ -199,6 +199,12 @@ class Entropy(unittest.TestCase):
             self.assertEqual(rules(f"{AWS} {comment}"), [])
         self.assertEqual(rules(f"{AWS} scanner: ignore"), ["aws-access-key"])
 
+    def test_inline_ignore_must_end_the_line(self):
+        self.assertEqual(rules(f"/* scanner: ignore */ {AWS}"), ["aws-access-key"])
+        self.assertEqual(rules(f"a # scanner: ignore; key={AWS}"), ["aws-access-key"])
+        for ending in ("/* scanner: ignore */", "{/* scanner: ignore */}", "# scanner: ignore  "):
+            self.assertEqual(rules(f"{AWS} {ending}"), [], ending)
+
     def test_several_secrets_on_one_line(self):
         self.assertEqual(rules(f"{AWS} {GITHUB}"), ["aws-access-key", "github-token"])
 
