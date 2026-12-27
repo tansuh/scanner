@@ -1,1 +1,121 @@
 # scanner
+
+Stops API keys, tokens, passwords and private keys from getting into Git. It runs as a
+pre-commit hook, and again as a GitHub Action for commits that skipped the hook.
+
+One Python file, no dependencies. Needs Python 3.9+ and Git 2.31+.
+
+```
+BLOCKED  config.py:12  aws-access-key  AKIA************
+```
+
+## Pre-commit hook
+
+From inside the repository you want to protect:
+
+```sh
+python3 /path/to/scanner/secret_scanner.py install
+```
+
+This copies the scanner into the repository's hooks folder. Run it again to update. It will
+not overwrite a hook that is already there; it prints the line to add to it instead.
+
+Or, with the [pre-commit](https://pre-commit.com) framework:
+
+```yaml
+repos:
+  - repo: https://github.com/tansuh/scanner
+    rev: <commit SHA or tag>
+    hooks:
+      - id: secret-scanner
+```
+
+## GitHub Action
+
+```yaml
+name: Secret scan
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: # scans the whole history
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # required
+          persist-credentials: false
+      - uses: tansuh/scanner@<commit SHA or tag>
+```
+
+It checks every commit in the pull request, not just the final result, because a secret that
+one commit adds and the next deletes can still be read in the history. To stop a pull request
+from merging when the scan fails, make the check required in the branch protection settings.
+
+**If the Action finds a real secret, it has already been pushed. Revoke and replace it.**
+Deleting the line is not enough.
+
+## What it finds
+
+- **Known formats** (regex): AWS, GitHub, GitLab, Slack, Stripe, Google, Anthropic, OpenAI,
+  Hugging Face, npm, PyPI, SendGrid, DigitalOcean and Shopify keys, JWTs, private keys,
+  passwords in URLs, and `Bearer`/`Basic` headers.
+- **Everything else** (entropy): random-looking values. The variable name sets how strict the
+  check is. `api_key = "…"` needs little evidence; a value with an ordinary name must be long
+  and very random. Git hashes, UUIDs, checksums, placeholders and identifiers are filtered out.
+
+Lockfiles, source maps, SVGs and minified files are checked for known formats only.
+
+## False positives
+
+End the line with a comment:
+
+```python
+TEST_KEY = "x9Kq2LmZ8vRt4WpY"  # scanner: ignore
+```
+
+Or add a `.secretsignore` file to the root of the repository:
+
+```
+# Files. `*` also matches `/`.
+path: tests/fixtures/*
+
+# Values. A regular expression that must match the whole secret.
+value: test_[a-z0-9]+
+
+# One finding in an old commit. Copy this line from the scan output.
+finding: <commit>:config.py:aws-access-key:12
+```
+
+An inline comment does not clear a finding in an earlier commit. Use `finding:` for that.
+
+## Commands
+
+| Command | Scans |
+| --- | --- |
+| `secret_scanner.py staged` | staged changes |
+| `secret_scanner.py range BASE HEAD` | every commit in `BASE..HEAD` |
+| `secret_scanner.py history [REV]` | every commit up to `REV` (default `HEAD`) |
+| `secret_scanner.py ci` | the commits of the current GitHub event |
+
+Exit status: `0` clean, `1` secrets found, `2` the scan could not run.
+
+## Limits
+
+- It guards against accidents, not against someone hiding a secret on purpose. A pull request
+  can add its own ignore rules, so review changes to `.secretsignore`.
+- It misses unquoted passwords in source code, passwords made only of letters, secrets split
+  over several lines, and secrets inside binary or compressed files.
+- It does not check whether a key is still active.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
+```
