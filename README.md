@@ -17,8 +17,9 @@ From inside the repository you want to protect:
 python3 /path/to/scanner/secret_scanner.py install
 ```
 
-This copies the scanner into the repository's hooks folder. Run it again to update. It will
-not overwrite a hook that is already there; it prints the line to add to it instead.
+This copies the scanner into the repository's hooks folder, as `pre-commit` and, for merges,
+`pre-merge-commit`. Run it again to update. It will not overwrite a hook that is already there;
+it prints the line to add instead.
 
 Or, with the [pre-commit](https://pre-commit.com) framework:
 
@@ -83,7 +84,7 @@ End the line with a comment:
 TEST_KEY = "x9Kq2LmZ8vRt4WpY"  # scanner: ignore
 ```
 
-Or add a `.secretsignore` file to the root of the repository:
+Or add a `.secretsignore` file to the root of the repository, and stage it with your change:
 
 ```
 # Files. `*` also matches `/`.

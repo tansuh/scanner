@@ -368,11 +368,15 @@ class Coverage:
         return "; ".join(parts)
 
 
-def git(*args: str) -> str:
+def git_bytes(*args: str) -> bytes:
     result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise ScanError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
-    return os.fsdecode(result.stdout).rstrip("\n")
+    return result.stdout
+
+
+def git(*args: str) -> str:
+    return os.fsdecode(git_bytes(*args)).rstrip("\n")
 
 
 def resolve(rev: str) -> str:
@@ -518,16 +522,14 @@ class Allowlist:
     findings: set[str] = field(default_factory=set)
 
     @classmethod
-    def load(cls, file: Path) -> "Allowlist":
+    def parse(cls, content: bytes) -> "Allowlist":
         allow = cls()
-        if not file.exists():
-            return allow
-        for number, line in enumerate(file.read_text("utf-8").splitlines(), 1):
+        for number, line in enumerate(content.decode("utf-8").splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
             kind, _, value = (part.strip() for part in line.partition(":"))
-            where = f"{file.name}:{number}"
+            where = f"{IGNORE_FILE}:{number}"
             if not value:
                 raise ScanError(f"{where}: expected `path:`, `value:` or `finding:` and a value")
             if kind == "path":
@@ -542,6 +544,19 @@ class Allowlist:
             else:
                 raise ScanError(f"{where}: unknown entry {kind!r}")
         return allow
+
+    @classmethod
+    def load(cls, root: Path) -> "Allowlist":
+        file = root / IGNORE_FILE
+        return cls.parse(file.read_bytes() if file.exists() else b"")
+
+    @classmethod
+    def load_staged(cls, root: Path) -> "Allowlist":
+        """Read the version being committed, because that is the one CI will use."""
+        is_staged = git("ls-files", "--", f":/{IGNORE_FILE}")
+        if not is_staged and (root / IGNORE_FILE).exists():
+            print(f"secret-scanner: note: {IGNORE_FILE} is not staged, so it is not used")
+        return cls.parse(git_bytes("cat-file", "blob", f":{IGNORE_FILE}") if is_staged else b"")
 
     def allows_path(self, path: str) -> bool:
         return any(fnmatchcase(path, pattern) for pattern in self.paths)
@@ -636,7 +651,7 @@ def report(findings: list[Finding], coverage: Coverage, annotate: bool) -> int:
     else:
         print(
             "Move each real one to an environment variable or a secret manager, then stage again.\n"
-            f"For a false positive, end the line with `# scanner: ignore` or use {IGNORE_FILE}."
+            f"For a false positive, end the line with `# scanner: ignore` or add it to\n{IGNORE_FILE} and stage that file."
         )
     return 1
 
@@ -700,6 +715,8 @@ HOOK = f"""#!/bin/sh
 {HOOK_MARKER}
 exec python3 -I "$(dirname "$0")/secret_scanner.py" staged
 """
+# Git runs `pre-merge-commit`, not `pre-commit`, for a merge without conflicts.
+HOOK_NAMES = ("pre-commit", "pre-merge-commit")
 
 
 def install(root: Path) -> int:
@@ -707,20 +724,23 @@ def install(root: Path) -> int:
     git_dir = (Path.cwd() / git("rev-parse", "--git-common-dir")).resolve()
     if root.resolve() not in hooks.parents and git_dir not in hooks.parents:
         raise ScanError(f"core.hooksPath is shared with other repositories ({hooks}); not changing it")
-    hook = hooks / "pre-commit"
-    if hook.is_symlink() or (hook.exists() and HOOK_MARKER not in hook.read_text(errors="replace")):
-        raise ScanError(
-            f"{hook} already exists. Add this line to it instead:\n"
-            f'  python3 -I "{Path(__file__).resolve()}" staged || exit 1'
-        )
+    targets = [hooks / name for name in HOOK_NAMES]
+    for hook in targets:
+        if hook.is_symlink() or (hook.exists() and HOOK_MARKER not in hook.read_text(errors="replace")):
+            raise ScanError(
+                f"{hook} already exists, so nothing was installed.\n"
+                f"Add this line to both {' and '.join(HOOK_NAMES)} yourself:\n"
+                f'  python3 -I "{Path(__file__).resolve()}" staged || exit 1'
+            )
     hooks.mkdir(parents=True, exist_ok=True)
     # A copy, so the hook keeps working if this checkout moves or is deleted.
-    target = hooks / "secret_scanner.py"
-    if target != Path(__file__).resolve():
-        shutil.copyfile(__file__, target)
-    hook.write_text(HOOK)
-    hook.chmod(0o755)
-    print(f"Installed {hook}")
+    copy = hooks / "secret_scanner.py"
+    if copy != Path(__file__).resolve():
+        shutil.copyfile(__file__, copy)
+    for hook in targets:
+        hook.write_bytes(HOOK.encode())  # bytes: Windows must not turn \n into \r\n
+        hook.chmod(0o755)
+        print(f"Installed {hook}")
     return 0
 
 
@@ -749,7 +769,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         root = Path(git("rev-parse", "--show-toplevel"))
         if args.command == "install":
             return install(root)
-        allow = Allowlist.load(root / IGNORE_FILE)
+        allow = Allowlist.load_staged(root) if args.command == "staged" else Allowlist.load(root)
         coverage = Coverage()
         if args.command == "staged":
             lines = staged_lines(coverage)

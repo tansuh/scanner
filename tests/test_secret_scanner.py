@@ -338,6 +338,15 @@ class Ignoring(RepoTest):
         out = self.scan("staged", status=0)
         self.assertIn("(3 added lines scanned; ignored by .secretsignore: 1 file, 1 finding)", out)
 
+    def test_staged_scan_uses_the_staged_allowlist(self):
+        self.write("a.py", AWS)
+        (self.root / ".secretsignore").write_text("path: a.py\n")
+        self.assertIn("is not staged", self.scan("staged", status=1))
+        self.git("add", ".secretsignore")
+        self.assertNotIn("is not staged", self.scan("staged", status=0))
+        (self.root / ".secretsignore").write_text("")
+        self.scan("staged", status=0)
+
     def test_mistakes_are_errors(self):
         for text in ("tests/*", "paths: tests/*", "value: (", "path:"):
             self.write(".secretsignore", text)
@@ -482,6 +491,25 @@ class Install(RepoTest):
         self.assertIn("BLOCKED  a.py:1", r.stdout + r.stderr)
         self.write("a.py", "ok = True\n")
         self.git("commit", "-m", "x")
+
+    def test_hook_blocks_a_clean_merge(self):
+        self.commit("a.py", "ok = True\n")
+        self.git("checkout", "-qb", "side")
+        self.commit("b.py", AWS)
+        self.git("checkout", "-q", "main")
+        self.commit("c.py", "ok = True\n")
+        self.scan("install", status=0)
+        r = self.git("merge", "--no-edit", "side", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("BLOCKED  b.py:1", r.stdout + r.stderr)
+
+    def test_existing_merge_hook_is_kept(self):
+        hook = self.root / ".git/hooks/pre-merge-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho mine\n")
+        self.assertIn("already exists", self.scan("install", status=2))
+        self.assertIn("mine", hook.read_text())
+        self.assertFalse((hook.parent / "pre-commit").exists())
 
     def test_existing_hook_is_kept(self):
         hook = self.root / ".git/hooks/pre-commit"
