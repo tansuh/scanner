@@ -26,6 +26,7 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from itertools import chain
 from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple, Optional
 
@@ -103,7 +104,7 @@ def entropy(s: str) -> float:
 # `name =`, `"name":`, `name: Type =`, `["name"] =`, `name("`, `"name", "`.
 # Only the left-hand side is matched, so nested assignments are found too.
 ASSIGNMENT = re.compile(
-    r"(?<![\w.\-])([A-Za-z_][\w.\-]{0,80})(?:\\?[\"'`])?\]?\s{0,8}"
+    r"(?<![\w.\-])-{0,2}([A-Za-z_][\w.\-]{0,80})(?:\\?[\"'`])?\]?\s{0,8}"
     r"(:\s{0,4}[\w.\[\]|<>? ]{1,40}=(?!=)|:=|=>|={1,3}|!={1,2}|:|[,(])\s{0,8}"
 )
 QUOTED_VALUE = re.compile(r"[A-Za-z@]{0,2}\\?([\"'`])((?:(?!\1)[^\s\\]){8,256})\\?\1")
@@ -113,6 +114,15 @@ CONFIG_VALUE = re.compile(r"([^\s\"'`]{8,256})(?=\s|$)")
 # With an uninformative name, only token-like text is worth measuring.
 TOKEN_VALUE = re.compile(r"([A-Za-z0-9+/_=\-]{24,100})(?=[\s\"'`,;)}\]<>\\|&]|$)")
 LONE_STRING = re.compile(r"([\"'`])([A-Za-z0-9+/_=\-]{24,100})\1")
+
+# Shapes without an assignment operator, or with the assignment inside a string.
+XML_ELEMENT = re.compile(r"<([A-Za-z_][\w.:\-]{0,80})(?:\s[^<>]{0,200})?>([^\s<>{][^\s<>]{7,255})</")
+QUOTED_TEXT = re.compile(r"([\"'`])[^\"'`]{12,1000}\1")
+CONNECTION_PASSWORD = re.compile(
+    r"(?i)(?<=[;\"'`])\s{0,2}(password|pwd)\s{0,2}=\s{0,2}([^\s;\"'`<>]{8,256})(?=[;\"'`])"
+)
+NETRC = re.compile(r"(?:^|\s)(password)\s{1,8}(\S{8,256})(?=\s|$)")
+NETRC_FILE = re.compile(r"(?:^|/)[._]netrc$")
 
 PASSWORD_NAME = re.compile(
     r"passw(?:or)?d|passphrase|pwd|"
@@ -290,6 +300,14 @@ def _high_entropy(line: str, path: str) -> Iterator[Match]:
         if is_suspicious(text, strength):
             rule = "high-entropy-string" if strength == "none" else "secret-assignment"
             yield Match(rule, text, start, start + len(text))
+    named = [XML_ELEMENT.finditer(line)]
+    named += [CONNECTION_PASSWORD.finditer(line, *text.span()) for text in QUOTED_TEXT.finditer(line)]
+    if NETRC_FILE.search(path):
+        named.append(NETRC.finditer(line))
+    for m in chain.from_iterable(named):
+        strength = classify(m.group(1))
+        if strength != "none" and is_suspicious(m.group(2), strength):
+            yield Match("secret-assignment", m.group(2), m.start(2), m.end(2))
     for m in LONE_STRING.finditer(line):
         if HASH_LABEL.search(line, max(0, m.start() - 40), m.start()):
             continue

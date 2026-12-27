@@ -108,6 +108,37 @@ class Entropy(unittest.TestCase):
         for path in ("app.py", "environment.py", "src/env.js", "run.ps1"):
             self.assertEqual(rules("DB_PASSWORD=hunter2024", path), [], path)
 
+    def test_command_line_option(self):
+        self.assertEqual(rules("mysql --password=hunter2024", "run.sh"), ["secret-assignment"])
+
+    def test_netrc(self):
+        line = "machine h login u password hunter2024"
+        for path in (".netrc", "_netrc", "home/.netrc"):
+            self.assertEqual(rules(line, path), ["secret-assignment"], path)
+        self.assertEqual(rules(line, "notes.txt"), [])
+
+    def test_xml_element(self):
+        for line in ("<password>hunter2024</password>", '<ns:apiKey type="x">' + R[:20] + "</ns:apiKey>"):  # scanner: ignore
+            self.assertEqual(rules(line, "settings.xml"), ["secret-assignment"], line)
+        for line in (
+            "<password>${env.PASSWORD_1}</password>",
+            "<password>{props.password1}</password>",
+            "<password>your-password-1</password>",
+            "<title>hunter2024</title>",
+        ):
+            self.assertEqual(rules(line, "settings.xml"), [], line)
+
+    def test_connection_string(self):
+        for line in (
+            '"db": "Password=hunter2024;Server=x"',  # scanner: ignore
+            '"db": "Server=x;Uid=sa;Pwd=hunter2024"',  # scanner: ignore
+            "conn = 'Server=x; Password = hunter2024; Database=y'",  # scanner: ignore
+        ):
+            self.assertEqual(rules(line, "appsettings.json"), ["secret-assignment"], line)
+        for line in ('"Password={0};Server=x"', 'f"password={password1};"', '"Server=x;Password=;"',
+                     "x = 1; password = form2.password1; y = 2"):  # fmt: skip  # scanner: ignore
+            self.assertEqual(rules(line, "app.py"), [], line)
+
     def test_pass_names(self):
         for name in ("PASS", "DB_PASS", "SMTP_PASS", "smtp.pass", "db-pass", "dbPass", "MYSQLPASS", "adminpass"):
             self.assertEqual(rules(f"{name}=hunter2024", ".env"), ["secret-assignment"], name)
@@ -158,10 +189,11 @@ class Entropy(unittest.TestCase):
 
     def test_long_lines_take_linear_time(self):
         n = 200_000
-        for unit in ("a", "a.", "eyJ", "eyJaaaaaaaaaaaa.", '"', "a:", "key=", "a://", "bearer ", "-----BEGIN ", "x: a ", "' "):
+        for unit in ("a", "a.", "eyJ", "eyJaaaaaaaaaaaa.", '"', "a:", "key=", "a://", "bearer ", "-----BEGIN ", "x: a ", "' ",
+                     "<a", "<a>", "<password>", "<a b", "password ", ";pwd=", '"pwd=', "--password="):  # fmt: skip
             with self.subTest(unit):
                 start = time.perf_counter()
-                s.scan_line(unit * (n // len(unit)))
+                s.scan_line(unit * (n // len(unit)), ".netrc")
                 self.assertLess(time.perf_counter() - start, 5)
 
 
