@@ -398,6 +398,13 @@ class Ignoring(RepoTest):
         (self.root / ".secretsignore").write_text("")
         self.scan("staged", status=0)
 
+    def test_unstaged_allowlist_edits_are_mentioned(self):
+        self.commit(".secretsignore", "# nothing yet\n")
+        self.write("a.py", AWS)
+        self.assertNotIn("note:", self.scan("staged", status=1))
+        (self.root / ".secretsignore").write_text("path: a.py\n")
+        self.assertIn("note: .secretsignore has unstaged changes", self.scan("staged", status=1))
+
     def test_mistakes_are_errors(self):
         for text in ("tests/*", "paths: tests/*", "value: (", "path:"):
             self.write(".secretsignore", text)

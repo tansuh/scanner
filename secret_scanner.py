@@ -581,6 +581,8 @@ class Allowlist:
         is_staged = git("ls-files", "--", f":/{IGNORE_FILE}")
         if not is_staged and (root / IGNORE_FILE).exists():
             print(f"secret-scanner: note: {IGNORE_FILE} is not staged, so it is not used")
+        elif git("diff", "--name-only", "--", f":/{IGNORE_FILE}"):
+            print(f"secret-scanner: note: {IGNORE_FILE} has unstaged changes, which are not used")
         return cls.parse(git_bytes("cat-file", "blob", f":{IGNORE_FILE}") if is_staged else b"")
 
     def allows_path(self, path: str) -> bool:
