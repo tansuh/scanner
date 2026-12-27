@@ -599,7 +599,9 @@ def report(findings: list[Finding], annotate: bool) -> int:
         print(
             "These are already in Git history. Revoke and replace each real one: deleting the\n"
             "line does not help, because anyone with the repository can still read the commit.\n"
-            f"For a false positive, add its `finding:` line to {IGNORE_FILE}."
+            f"For a false positive, add a `value:` pattern to {IGNORE_FILE}. Use the `finding:` line\n"
+            "only for commits that are already on a permanent branch: squashing or rebasing gives\n"
+            "the commit a new ID, and the entry stops matching."
         )
     else:
         print(

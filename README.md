@@ -89,11 +89,13 @@ path: tests/fixtures/*
 # Values. A regular expression that must match the whole secret.
 value: test_[a-z0-9]+
 
-# One finding in an old commit. Copy this line from the scan output.
+# One finding in a commit that is already on `main`. Copy this line from the scan output.
 finding: <commit>:config.py:aws-access-key:12
 ```
 
-An inline comment does not clear a finding in an earlier commit. Use `finding:` for that.
+An inline comment does not clear a finding in an earlier commit. In a branch that is not merged
+yet, use `value:` for that. A `finding:` entry contains the commit ID, which changes when the
+branch is squashed or rebased, so the entry would stop working on `main`.
 
 ## Commands
 

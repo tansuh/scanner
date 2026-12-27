@@ -415,6 +415,20 @@ class Ci(RepoTest):
         self.assertNotIn(GITHUB, out)
         self.ci("pull_request", pull("f" * 40, bad), 2)
 
+    def test_value_entry_survives_a_squash_merge(self):
+        base = self.commit()
+        self.git("checkout", "-qb", "topic")
+        head = self.commit("a.py", AWS)
+        event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+        self.assertIn("add a `value:` pattern", self.ci("pull_request", event, 1))
+        self.commit(".secretsignore", "value: AKIAQ3E.*\n")
+        event["pull_request"]["head"]["sha"] = self.git("rev-parse", "HEAD")
+        self.ci("pull_request", event, 0)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--squash", "topic")
+        self.git("commit", "-qm", "squashed")
+        self.push(base, self.git("rev-parse", "HEAD"), ref="refs/heads/main")
+
     def test_push(self):
         zero = "0" * 40
         bad = self.commit("a.py", AWS)
