@@ -317,6 +317,22 @@ class Staged(RepoTest):
         self.write("a.py", AWS)
         self.scan("staged", status=1)
 
+    def test_renamed_file_is_scanned_again(self):
+        self.commit("old.py", AWS)
+        self.git("mv", "old.py", "new.py")
+        self.assertIn("new.py:1", self.scan("staged", status=1))
+
+    def test_textconv_cannot_hide_a_file(self):
+        self.git("config", "diff.hide.textconv", "true")  # `true` prints nothing
+        self.write(".gitattributes", "*.py diff=hide\n")
+        self.write("a.py", AWS)
+        self.scan("staged", status=1)
+
+    def test_nuls_on_both_sides_are_not_utf16(self):
+        self.assertTrue(s._is_utf16("key=1".encode("utf-16-le")))
+        self.assertTrue(s._is_utf16("key=1".encode("utf-16-be")))
+        self.assertFalse(s._is_utf16(b"\0\0a\0\0b\0\0"))
+
     def test_content_that_imitates_a_diff_header(self):
         self.write("real.txt", f"++ b/fake.txt\n@@ -0,0 +1 @@\n{AWS}\n")
         self.assertIn("real.txt:3", self.scan("staged", status=1))
@@ -397,6 +413,11 @@ class Ignoring(RepoTest):
         self.assertNotIn("is not staged", self.scan("staged", status=0))
         (self.root / ".secretsignore").write_text("")
         self.scan("staged", status=0)
+
+    def test_staged_allowlist_is_found_from_a_subdirectory(self):
+        self.write("sub/a.py", AWS)
+        self.write(".secretsignore", "path: sub/*\n")
+        self.scan("staged", status=0, cwd=self.root / "sub")
 
     def test_unstaged_allowlist_edits_are_mentioned(self):
         self.commit(".secretsignore", "# nothing yet\n")
@@ -702,6 +723,16 @@ class Install(RepoTest):
         self.assertIn("BLOCKED  a.py:1", r.stdout + r.stderr)
         self.write("a.py", "ok = True\n")
         self.git("commit", "-m", "x")
+
+    def test_hook_ignores_python_environment_variables(self):
+        self.scan("install", status=0)
+        hostile = self.root.parent / "hostile"
+        hostile.mkdir()
+        (hostile / "json.py").write_text("raise SystemExit('hostile module imported')")
+        self.env["PYTHONPATH"] = str(hostile)
+        self.write("a.py", "ok = True\n")
+        r = self.git("commit", "-m", "x", check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_hook_blocks_a_clean_merge(self):
         self.commit("a.py", "ok = True\n")
