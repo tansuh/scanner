@@ -25,11 +25,12 @@ import subprocess
 import sys
 from bisect import bisect_left
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from itertools import chain
 from pathlib import Path
-from typing import Iterable, Iterator, NamedTuple, Optional
+from typing import NamedTuple
 
 __version__ = "1.0.0"
 
@@ -354,7 +355,7 @@ def scan_line(line: str, path: str = "") -> list[Match]:
 
 
 class AddedLine(NamedTuple):
-    commit: Optional[str]
+    commit: str | None
     path: str
     number: int
     text: str
@@ -366,7 +367,7 @@ class Coverage:
 
     lines: int = 0
     binary_files: int = 0
-    ignored_files: set[tuple[Optional[str], str]] = field(default_factory=set)
+    ignored_files: set[tuple[str | None, str]] = field(default_factory=set)
     ignored_findings: int = 0
 
     def __str__(self) -> str:
@@ -387,7 +388,7 @@ GIT = ["git", "--no-replace-objects"]
 
 
 def git_bytes(*args: str) -> bytes:
-    result = subprocess.run([*GIT, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = subprocess.run([*GIT, *args], capture_output=True)
     if result.returncode:
         raise ScanError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
     return result.stdout
@@ -452,7 +453,16 @@ def _is_utf16(content: bytes) -> bool:
     return min(even, odd) == 0 and max(even, odd) * 3 >= len(content)
 
 
-def parse_diff(stream: Iterable[bytes], coverage: Optional[Coverage] = None) -> Iterator[AddedLine]:
+def _decode_line(content: bytes, utf16: bool) -> str | None:
+    """Return the text of a line, or None if it can only come from a binary file."""
+    if utf16 or _is_utf16(content):
+        content = content.replace(b"\0", b"")
+    elif b"\0" in content:
+        return None
+    return content.decode("utf-8", "replace")
+
+
+def parse_diff(stream: Iterable[bytes], coverage: Coverage | None = None) -> Iterator[AddedLine]:
     """Yield added lines from a Git patch, including combined (merge) patches.
 
     Hunk sizes are tracked, so that file content which imitates a diff header
@@ -460,7 +470,7 @@ def parse_diff(stream: Iterable[bytes], coverage: Optional[Coverage] = None) -> 
     If the sizes do not add up, the scan fails instead of skipping the rest.
     """
     coverage = coverage or Coverage()
-    commit: Optional[str] = None
+    commit: str | None = None
     path = ""
     binary = utf16 = False
     old: list[int] = []  # lines left in the hunk, for each parent
@@ -486,13 +496,14 @@ def parse_diff(stream: Iterable[bytes], coverage: Optional[Coverage] = None) -> 
                 utf16 = True  # e.g. a .env file written by PowerShell
             if marks != b"+" * width:  # already present in a parent
                 continue
-            if utf16 or _is_utf16(content):
-                content = content.replace(b"\0", b"")
-            elif b"\0" in content and not binary:
+            if binary:
+                continue
+            text = _decode_line(content, utf16)
+            if text is None:
                 binary = True
                 coverage.binary_files += 1
-            if not binary:
-                yield AddedLine(commit, path, number, content.decode("utf-8", "replace"))
+            else:
+                yield AddedLine(commit, path, number, text)
             continue
 
         hunk = HUNK.match(raw)
@@ -538,7 +549,7 @@ class Allowlist:
     findings: set[str] = field(default_factory=set)
 
     @classmethod
-    def parse(cls, content: bytes) -> "Allowlist":
+    def parse(cls, content: bytes) -> Allowlist:
         allow = cls()
         for number, line in enumerate(content.decode("utf-8-sig").splitlines(), 1):
             line = line.strip()
@@ -562,12 +573,12 @@ class Allowlist:
         return allow
 
     @classmethod
-    def load(cls, root: Path) -> "Allowlist":
+    def load(cls, root: Path) -> Allowlist:
         file = root / IGNORE_FILE
         return cls.parse(file.read_bytes() if file.exists() else b"")
 
     @classmethod
-    def load_staged(cls, root: Path) -> "Allowlist":
+    def load_staged(cls, root: Path) -> Allowlist:
         """Read the version being committed, because that is the one CI will use."""
         is_staged = git("ls-files", "--", f":/{IGNORE_FILE}")
         if not is_staged and (root / IGNORE_FILE).exists():
@@ -592,7 +603,7 @@ class Finding:
     match: Match
 
     @property
-    def id(self) -> Optional[str]:
+    def id(self) -> str | None:
         """Names a finding in a commit. Contains nothing derived from the secret."""
         if self.line.commit is None:
             return None
@@ -690,7 +701,8 @@ def report(findings: list[Finding], coverage: Coverage, annotate: bool) -> int:
     else:
         print(
             "Move each real one to an environment variable or a secret manager, then stage again.\n"
-            f"For a false positive, end the line with `# scanner: ignore` or add it to\n{IGNORE_FILE} and stage that file."
+            f"For a false positive, end the line with `# scanner: ignore`, or add it to\n"
+            f"{IGNORE_FILE} and stage that file."
         )
     return 1
 
@@ -795,7 +807,7 @@ def install(root: Path) -> int:
 # --------------------------------------------------------------------------
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="secret_scanner.py", description="Find secrets in Git changes.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)

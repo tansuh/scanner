@@ -136,7 +136,10 @@ class Entropy(unittest.TestCase):
         self.assertEqual(rules(line, "notes.txt"), [])
 
     def test_xml_element(self):
-        for line in ("<password>hunter2024</password>", '<ns:apiKey type="x">' + R[:20] + "</ns:apiKey>"):  # scanner: ignore
+        for line in (
+            "<password>hunter2024</password>",  # scanner: ignore
+            '<ns:apiKey type="x">' + R[:20] + "</ns:apiKey>",
+        ):
             self.assertEqual(rules(line, "settings.xml"), ["secret-assignment"], line)
         for line in (
             "<password>${env.PASSWORD_1}</password>",
@@ -215,8 +218,12 @@ class Entropy(unittest.TestCase):
 
     def test_long_lines_take_linear_time(self):
         n = 200_000
-        for unit in ("a", "a.", "eyJ", "eyJaaaaaaaaaaaa.", '"', "a:", "key=", "a://", "bearer ", "-----BEGIN ", "x: a ", "' ",
-                     "<a", "<a>", "<password>", "<a b", "password ", ";pwd=", '"pwd=', "--password="):  # fmt: skip
+        units = [
+            "a", "a.", "eyJ", "eyJaaaaaaaaaaaa.", '"', "a:", "key=",
+            "a://", "bearer ", "-----BEGIN ", "x: a ", "' ", "<a", "<a>",
+            "<password>", "<a b", "password ", ";pwd=", '"pwd=', "--password=",
+        ]  # fmt: skip
+        for unit in units:
             with self.subTest(unit):
                 start = time.perf_counter()
                 s.scan_line(unit * (n // len(unit)), ".netrc")
@@ -316,12 +323,15 @@ class Staged(RepoTest):
                 self.assertIn(name.replace("\t", "?") + ":1", self.scan("staged", status=1))
                 self.git("rm", "-qf", "--", name)
 
-    def test_encodings(self):
+    def test_binary_file_is_skipped(self):
         self.write("a.bin", b"\x00\x01" + AWS.encode())
         self.scan("staged", status=0)
+
+    def test_new_utf16_file(self):
         self.write("b.env", b"\xff\xfe" + f"A=1\r\nK={AWS}\r\n".encode("utf-16-le"))
         self.assertIn("b.env:2", self.scan("staged", status=1))
-        self.git("rm", "-qf", "b.env")
+
+    def test_invalid_utf8_and_form_feed(self):
         self.write("c.txt", b"\xff\xfa\x0c" + AWS.encode() + b"\r\n")
         self.assertIn("c.txt:1", self.scan("staged", status=1))
 
@@ -350,15 +360,22 @@ class Staged(RepoTest):
 
 
 class Ignoring(RepoTest):
-    def test_paths_and_values(self):
+    def scan_with(self, entries, status):
         self.write("tests/data/keys.txt", AWS)
-        self.scan("staged", status=1)
-        self.write(".secretsignore", "# test data\npath: tests/data/*\n")
-        self.scan("staged", status=0)
-        self.write(".secretsignore", "value: AKIAQ3E.*\n")
-        self.scan("staged", status=0)
-        self.write(".secretsignore", "value: AKIAQ3E\n")  # must match in full
-        self.scan("staged", status=1)
+        self.write(".secretsignore", entries)
+        self.scan("staged", status=status)
+
+    def test_empty_file(self):
+        self.scan_with("", status=1)
+
+    def test_path(self):
+        self.scan_with("# test data\npath: tests/data/*\n", status=0)
+
+    def test_value(self):
+        self.scan_with("value: AKIAQ3E.*\n", status=0)
+
+    def test_value_must_match_in_full(self):
+        self.scan_with("value: AKIAQ3E\n", status=1)
 
     def test_report_counts_what_was_ignored(self):
         self.write("tests/a.txt", f"{AWS}\n{AWS}\n")
@@ -457,10 +474,10 @@ class History(RepoTest):
             started.append(popen(*args, **kwargs))
             return started[-1]
 
-        with mock.patch.object(s.subprocess, "Popen", record):
-            with mock.patch.object(s, "parse_diff", side_effect=s.ScanError):
-                with self.assertRaises(s.ScanError):
-                    list(s._run_diff(s.Coverage(), ["--version"]))
+        popen_patch = mock.patch.object(s.subprocess, "Popen", record)
+        parse_patch = mock.patch.object(s, "parse_diff", side_effect=s.ScanError)
+        with popen_patch, parse_patch, self.assertRaises(s.ScanError):
+            list(s._run_diff(s.Coverage(), ["--version"]))
         self.assertIsNotNone(started[0].returncode)
 
     def test_unknown_or_hostile_revision(self):
@@ -485,7 +502,8 @@ class Ci(RepoTest):
         old = self.commit("old.py", AWS)
         clean = self.commit()
         bad = self.commit("a,b.py", GITHUB)
-        pull = lambda base, head: {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+        def pull(base, head):
+            return {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
         self.ci("pull_request", pull(old, clean), 0)
         out = self.ci("pull_request", pull(old, bad), 1)
         self.assertIn("::error file=a%2Cb.py,line=1,", out)
@@ -516,6 +534,21 @@ class Ci(RepoTest):
         self.push("f" * 40, clean)  # force push
         self.push(zero, clean, ref="refs/heads/main", status=1)
         self.ci("push", {"deleted": True}, 0)
+
+    def test_merge_group(self):
+        base = self.commit()
+        head = self.commit("a.py", AWS)
+        def group(base, head):
+            return {"merge_group": {"base_sha": base, "head_sha": head}}
+        self.assertIn(head, self.ci("merge_group", group(base, head), 1))
+        self.ci("merge_group", group(head, self.commit()), 0)
+
+    def test_tag_push(self):
+        zero = "0" * 40
+        old = self.commit("old.py", AWS)
+        self.git("update-ref", "refs/remotes/origin/main", old)
+        self.push(zero, old, ref="refs/tags/v1")  # already on main
+        self.push(zero, self.commit("a.py", GITHUB), ref="refs/tags/v2", status=1)
 
     def test_step_summary(self):
         self.commit("a|b_<i>.py", AWS)
@@ -603,6 +636,14 @@ class Install(RepoTest):
         hook.write_text("#!/bin/sh\necho mine\n")
         self.assertIn("already exists", self.scan("install", status=2))
         self.assertIn("mine", hook.read_text())
+
+    def test_install_from_a_worktree(self):
+        self.commit()
+        self.git("worktree", "add", "-q", "../tree")
+        self.root = self.root.parent / "tree"
+        self.scan("install", status=0)
+        self.write("a.py", AWS)
+        self.assertIn("BLOCKED  a.py:1", (r := self.git("commit", "-m", "x", check=False)).stdout + r.stderr)
 
     def test_shared_hooks_directory_is_refused(self):
         self.git("config", "core.hooksPath", str(self.root.parent / "shared"))
