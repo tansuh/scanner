@@ -517,6 +517,17 @@ class Ci(RepoTest):
         self.push(zero, clean, ref="refs/heads/main", status=1)
         self.ci("push", {"deleted": True}, 0)
 
+    def test_step_summary(self):
+        self.commit("a|b_<i>.py", AWS)
+        summary = self.root.parent / "summary.md"
+        event = self.root.parent / "event.json"
+        event.write_text("{}")
+        env = dict(GITHUB_EVENT_NAME="schedule", GITHUB_EVENT_PATH=str(event), GITHUB_STEP_SUMMARY=str(summary))
+        self.scan("ci", status=1, env=env)
+        text = summary.read_text()
+        self.assertIn("| a\\|b\\_\\<i\\>\\.py | 1 | aws-access-key | ", text)
+        self.assertNotIn(AWS[4:], text)
+
     def test_other_events_scan_everything(self):
         self.commit("a.py", AWS)
         self.commit("a.py", "")
@@ -539,6 +550,20 @@ class Ci(RepoTest):
         self.assertIn("the push event has no 'after' field", out)
         self.assertNotIn("must run in GitHub Actions", out)
         self.assertIn("not valid JSON", self.ci("push", "{", 2, raw=True))
+
+
+class Output(RepoTest):
+    def test_version(self):
+        self.assertEqual(self.scan("--version", status=0).strip(), f"secret_scanner.py {s.__version__}")
+
+    def test_colour_only_on_a_terminal(self):
+        self.write("a.py", AWS)
+        self.assertNotIn("\033", self.scan("staged", status=1))
+        terminal = mock.Mock(isatty=lambda: True)
+        with mock.patch.object(s.sys, "stdout", terminal), mock.patch.dict(os.environ, clear=True):
+            self.assertIn("\033[", s.blocked_label())
+            os.environ["NO_COLOR"] = "1"
+            self.assertEqual(s.blocked_label(), "BLOCKED")
 
 
 class Install(RepoTest):

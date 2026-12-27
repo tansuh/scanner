@@ -31,6 +31,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Iterable, Iterator, NamedTuple, Optional
 
+__version__ = "1.0.0"
+
 IGNORE_FILE = ".secretsignore"
 
 
@@ -642,13 +644,36 @@ def _annotation(finding: Finding) -> str:
     )
 
 
+def blocked_label() -> str:
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        return "\033[1;31mBLOCKED\033[0m"
+    return "BLOCKED"
+
+
+def write_summary(file: str, findings: list[Finding], coverage: Coverage) -> None:
+    """Add a table to the GitHub job page. Annotations can point at lines that no longer exist."""
+
+    def escape(s: str) -> str:
+        return re.sub(r"([^\w\s/-]|_)", r"\\\1", printable(s))
+
+    with open(file, "a", encoding="utf-8") as out:
+        out.write(f"### Secret scan: {len(findings)} possible secret(s)\n\n{coverage}\n\n")
+        if findings:
+            out.write("| File | Line | Rule | Commit |\n| --- | --- | --- | --- |\n")
+        for f in findings:
+            commit = (f.line.commit or "")[:12]
+            out.write(f"| {escape(f.line.path)} | {f.line.number} | {f.match.rule} | {commit} |\n")
+        if findings:
+            out.write("\nRevoke and replace each real secret. Deleting the line is not enough.\n")
+
+
 def report(findings: list[Finding], coverage: Coverage, annotate: bool) -> int:
     if not findings:
         print(f"secret-scanner: no secrets found ({coverage})")
         return 0
     for f in findings:
         place = f"{printable(f.line.path)}:{f.line.number}"
-        print(f"BLOCKED  {place}  {f.match.rule}  {printable(f.match.masked)}")
+        print(f"{blocked_label()}  {place}  {f.match.rule}  {printable(f.match.masked)}")
         if f.id:
             print(f"         finding: {printable(f.id)}")
         if annotate:
@@ -772,6 +797,7 @@ def install(root: Path) -> int:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="secret_scanner.py", description="Find secrets in Git changes.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("staged", help="scan staged changes")
     range_parser = commands.add_parser("range", help="scan every commit in BASE..HEAD")
@@ -800,7 +826,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             lines = commit_lines(coverage, resolve(args.rev))
         else:
             lines = ci_lines(coverage)
-        return report(scan(lines, allow, coverage), coverage, annotate=args.command == "ci")
+        findings = scan(lines, allow, coverage)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if args.command == "ci" and summary:
+            write_summary(summary, findings, coverage)
+        return report(findings, coverage, annotate=args.command == "ci")
     except (ScanError, OSError, ValueError) as e:
         print(f"secret-scanner: error: {e}", file=sys.stderr)
         return 2
