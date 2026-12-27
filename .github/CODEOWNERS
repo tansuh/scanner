@@ -1,0 +1,4 @@
+# Files that can weaken the scan of a pull request.
+/.secretsignore @tansuh
+/.github/ @tansuh
+/action.yml @tansuh
