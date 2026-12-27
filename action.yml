@@ -1,0 +1,11 @@
+name: Secret scanner
+description: Fail when a commit contains an API key, token, password or private key.
+branding:
+  icon: lock
+  color: red
+runs:
+  using: composite
+  steps:
+    # -I stops Python from importing modules out of the repository being scanned.
+    - shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/secret_scanner.py" ci

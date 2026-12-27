@@ -1,0 +1,9 @@
+- id: secret-scanner
+  name: secret scanner
+  description: Block commits that add API keys, tokens, passwords or private keys.
+  entry: secret_scanner.py staged
+  language: script
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+  minimum_pre_commit_version: 3.2.0 # the first with this stage name
