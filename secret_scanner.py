@@ -114,7 +114,10 @@ CONFIG_VALUE = re.compile(r"([^\s\"'`]{8,256})(?=\s|$)")
 TOKEN_VALUE = re.compile(r"([A-Za-z0-9+/_=\-]{24,100})(?=[\s\"'`,;)}\]<>\\|&]|$)")
 LONE_STRING = re.compile(r"([\"'`])([A-Za-z0-9+/_=\-]{24,100})\1")
 
-PASSWORD_NAME = re.compile(r"passw(?:or)?d|passphrase|pwd")
+PASSWORD_NAME = re.compile(
+    r"passw(?:or)?d|passphrase|pwd|"
+    r"(?:^|[_.\-]|db|sql|smtp|mail|ftp|user|root|admin)pass$"  # but not `bypass`
+)
 SECRET_NAME = re.compile(
     r"secret|token(?!iz)|credential|"
     r"(?:api|auth|access|private|encryption|signing|account|master|service)[_.\-]?key"

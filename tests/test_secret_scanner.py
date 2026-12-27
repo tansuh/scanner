@@ -101,6 +101,12 @@ class Entropy(unittest.TestCase):
         self.assertEqual(rules("password: hunter2024", "k8s/app.yaml"), ["secret-assignment"])
         self.assertEqual(rules("password = form2.password1", "app.py"), [])
 
+    def test_pass_names(self):
+        for name in ("PASS", "DB_PASS", "SMTP_PASS", "smtp.pass", "db-pass", "dbPass", "MYSQLPASS", "adminpass"):
+            self.assertEqual(rules(f"{name}=hunter2024", ".env"), ["secret-assignment"], name)
+        for name in ("bypass", "compass", "TRESPASS", "pass_count", "passenger"):
+            self.assertEqual(rules(f"{name}=hunter2024", ".env"), [], name)
+
     def test_no_telling_name(self):
         self.assertEqual(rules(f'x = "{R[:32]}"'), ["high-entropy-string"])
         self.assertEqual(rules(f'x = "{R[:32]}"', "yarn.lock"), [])
