@@ -156,6 +156,8 @@ class Entropy(unittest.TestCase):
             'api_key = os.environ["API_KEY"]',
             'api_key = os.getenv("SERVICE_API_KEY_2")',
             'api_key = "your-api-key-goes-here-123"',
+            "password = var.db_password1",  # scanner: ignore
+            "if password != confirm_password2:",
             'secret = "${VAULT_SECRET_42}"',
             "token = generate_token(user1, scope2)",
             'commit = "9fceb02d0ae598e95dc970b74767f19372d61af8"',

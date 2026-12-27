@@ -288,6 +288,8 @@ def _high_entropy(line: str, path: str) -> Iterator[Match]:
                 pattern = TOKEN_VALUE
             else:
                 pattern = CONFIG_VALUE if is_config else BARE_VALUE
+                if strength == "password" and not is_config:
+                    strength = "secret"  # in code, a bare word is usually a variable
             value = pattern.match(line, m.end())
             if not value:
                 continue
