@@ -222,6 +222,11 @@ class Entropy(unittest.TestCase):
                 s.scan_line(unit * (n // len(unit)), ".netrc")
                 self.assertLess(time.perf_counter() - start, 5)
 
+    def test_many_matches_on_one_line(self):
+        start = time.perf_counter()
+        self.assertEqual(len(s.scan_line(f"{AWS} " * 16_000)), 16_000)
+        self.assertLess(time.perf_counter() - start, 3)
+
 
 class RepoTest(unittest.TestCase):
     """Runs the real script against real repositories."""

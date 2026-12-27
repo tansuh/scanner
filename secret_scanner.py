@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -329,17 +330,20 @@ def scan_line(line: str, path: str = "") -> list[Match]:
     """Return the secrets in one line. Overlapping matches are reported once."""
     if INLINE_IGNORE.search(line):
         return []
-    kept: list[Match] = []
+    kept: list[Match] = []  # sorted, and never overlapping
+    starts: list[int] = []
 
     def add(matches: Iterable[Match]) -> None:
         for m in matches:
-            if all(m.end <= k.start or m.start >= k.end for k in kept):
-                kept.append(m)
+            i = bisect_left(starts, m.end)  # kept[:i] start before m ends
+            if i == 0 or kept[i - 1].end <= m.start:
+                kept.insert(i, m)
+                starts.insert(i, m.start)
 
     add(_known_formats(line))
     if not NO_ENTROPY_FILE.search(path):
         add(_high_entropy(line, path))
-    return sorted(kept, key=lambda m: m.start)
+    return kept
 
 
 # --------------------------------------------------------------------------
