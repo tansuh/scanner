@@ -9,7 +9,8 @@ permissions:
 
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  # Let runs on main finish: only they test macOS.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit:
@@ -20,7 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         # Ubuntu 24.04 is the newest Ubuntu image that has Python 3.9.
-        os: [ubuntu-24.04, macos-latest]
+        # macOS runs only after a merge: its machines are scarce, and a pull request would wait for them.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-latest"]') }}
         python-version: ["3.9", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
