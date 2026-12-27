@@ -651,6 +651,17 @@ class Ci(RepoTest):
     def test_outside_actions(self):
         self.scan("ci", status=2)
 
+    def test_event_with_an_unexpected_structure(self):
+        self.commit()
+        for name, event in (
+            ("pull_request", {"pull_request": None}),
+            ("pull_request", []),
+            ("push", []),
+            ("push", {"after": "HEAD", "before": None}),
+        ):
+            with self.subTest(f"{name}: {event}"):
+                self.assertIn("expected structure", self.ci(name, event, 2))
+
     def test_bad_event_payload(self):
         self.commit()
         out = self.ci("push", {"ref": "refs/heads/main"}, 2)

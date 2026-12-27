@@ -789,6 +789,8 @@ def ci_lines(coverage: Coverage) -> Iterator[AddedLine]:
         revisions = ci_revisions(event_name, event)
     except KeyError as e:
         raise ScanError(f"the {event_name} event has no {e} field") from None
+    except (AttributeError, TypeError):
+        raise ScanError(f"the {event_name} event payload does not have the expected structure") from None
     return commit_lines(coverage, *revisions) if revisions else iter(())
 
 
