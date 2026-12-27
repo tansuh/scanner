@@ -376,6 +376,15 @@ def _run_diff(args: list[str]) -> Iterator[AddedLine]:
 HUNK = re.compile(rb"^(@@+) ((?:-\d+(?:,\d+)? )+)\+(\d+)(?:,(\d+))? @@+")
 
 
+def _is_utf16(content: bytes) -> bool:
+    """Mostly ASCII text in UTF-16: NULs fill every other byte, on one side only.
+
+    Needed when the byte-order mark in line 1 is not part of the diff.
+    """
+    even, odd = content[::2].count(0), content[1::2].count(0)
+    return min(even, odd) == 0 and max(even, odd) * 3 >= len(content)
+
+
 def parse_diff(stream: Iterable[bytes]) -> Iterator[AddedLine]:
     """Yield added lines from a Git patch, including combined (merge) patches.
 
@@ -405,11 +414,11 @@ def parse_diff(stream: Iterable[bytes]) -> Iterator[AddedLine]:
             old = [n - (c == ord(" ")) for n, c in zip(old, marks)]
             new -= 1
             number += 1
-            if marks != b"+" * width:  # already present in a parent
-                continue
             if number == 1 and content[:2] in (b"\xff\xfe", b"\xfe\xff"):
                 utf16 = True  # e.g. a .env file written by PowerShell
-            if utf16:
+            if marks != b"+" * width:  # already present in a parent
+                continue
+            if utf16 or _is_utf16(content):
                 content = content.replace(b"\0", b"")
             elif b"\0" in content:
                 binary = True

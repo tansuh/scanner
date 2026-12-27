@@ -249,6 +249,19 @@ class Staged(RepoTest):
         self.write("c.txt", b"\xff\xfa\x0c" + AWS.encode() + b"\r\n")
         self.assertIn("c.txt:1", self.scan("staged", status=1))
 
+    def test_edited_utf16_file(self):
+        old = "A=1\r\nB=2\r\nC=3\r\nD=4\r\n"
+        for name, codec, bom in (("le.env", "utf-16-le", b"\xff\xfe"), ("be.env", "utf-16-be", b"\xfe\xff")):
+            for place, new, line in (
+                ("append", f"{old}K={AWS}\r\n", 5),
+                ("append after blank and non-ASCII lines", f"{old}\r\n# é — ü\r\nK={AWS}", 7),
+                ("line 2", old.replace("B=2", f"B={AWS}"), 2),
+            ):
+                with self.subTest(f"{name}: {place}"):
+                    self.commit(name, bom + old.encode(codec))
+                    self.write(name, bom + new.encode(codec))
+                    self.assertIn(f"{name}:{line}  aws", self.scan("staged", status=1))
+
     def test_not_a_repository(self):
         self.scan("staged", status=2, cwd=self.root.parent)
 
