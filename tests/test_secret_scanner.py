@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "secret_scanner.py"
 sys.path.insert(0, str(SCRIPT.parent))
@@ -436,6 +437,26 @@ class History(RepoTest):
         for patch in (b"@@ -0,0 +1,3 @@\n+a\ncommit abc\n", b"@@ -0,0 +1,3 @@\n+a\n"):
             with self.assertRaises(s.ScanError):
                 list(s.parse_diff(patch.splitlines(keepends=True)))
+
+    def test_git_replace_cannot_hide_a_commit(self):
+        clean = self.commit()
+        bad = self.commit("a.py", AWS)
+        self.git("replace", bad, clean)
+        self.assertIn("a.py:1", self.scan("history", status=1))
+
+    def test_git_is_waited_for_when_parsing_fails(self):
+        started = []
+        popen = subprocess.Popen
+
+        def record(*args, **kwargs):
+            started.append(popen(*args, **kwargs))
+            return started[-1]
+
+        with mock.patch.object(s.subprocess, "Popen", record):
+            with mock.patch.object(s, "parse_diff", side_effect=s.ScanError):
+                with self.assertRaises(s.ScanError):
+                    list(s._run_diff(s.Coverage(), ["--version"]))
+        self.assertIsNotNone(started[0].returncode)
 
     def test_unknown_or_hostile_revision(self):
         self.commit()

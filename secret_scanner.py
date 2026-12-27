@@ -376,8 +376,12 @@ class Coverage:
         return "; ".join(parts)
 
 
+# `git replace` can make a commit look like another one, but only in one clone.
+GIT = ["git", "--no-replace-objects"]
+
+
 def git_bytes(*args: str) -> bytes:
-    result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = subprocess.run([*GIT, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise ScanError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
     return result.stdout
@@ -422,13 +426,11 @@ def commit_lines(coverage: Coverage, *revisions: str) -> Iterator[AddedLine]:
 
 
 def _run_diff(coverage: Coverage, args: list[str]) -> Iterator[AddedLine]:
-    process = subprocess.Popen(
-        ["git", "-c", "core.quotePath=false", *args], stdout=subprocess.PIPE
-    )
-    assert process.stdout
-    with process.stdout:
+    command = [*GIT, "-c", "core.quotePath=false", *args]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        assert process.stdout
         yield from parse_diff(process.stdout, coverage)
-    if process.wait():
+    if process.returncode:
         raise ScanError(f"git exited with status {process.returncode}")
 
 
