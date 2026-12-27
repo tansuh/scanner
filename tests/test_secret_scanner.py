@@ -156,8 +156,13 @@ class Entropy(unittest.TestCase):
             "conn = 'Server=x; Password = hunter2024; Database=y'",  # scanner: ignore
         ):
             self.assertEqual(rules(line, "appsettings.json"), ["secret-assignment"], line)
-        for line in ('"Password={0};Server=x"', 'f"password={password1};"', '"Server=x;Password=;"',
-                     "x = 1; password = form2.password1; y = 2"):  # fmt: skip  # scanner: ignore
+        for line in (
+            '"password = form2.password1"',
+            '"Password={0};Server=x"',
+            'f"password={password1};"',
+            '"Server=x;Password=;"',
+            "x = 1; password = form2.password1; y = 2",  # scanner: ignore
+        ):
             self.assertEqual(rules(line, "app.py"), [], line)
 
     def test_pass_names(self):

@@ -313,7 +313,7 @@ def _high_entropy(line: str, path: str) -> Iterator[Match]:
             rule = "high-entropy-string" if strength == "none" else "secret-assignment"
             yield Match(rule, text, start, start + len(text))
     named = [XML_ELEMENT.finditer(line)]
-    named += [CONNECTION_PASSWORD.finditer(line, *text.span()) for text in QUOTED_TEXT.finditer(line)]
+    named += [CONNECTION_PASSWORD.finditer(line, *text.span()) for text in QUOTED_TEXT.finditer(line) if ";" in text[0]]
     if NETRC_FILE.search(path):
         named.append(NETRC.finditer(line))
     for m in chain.from_iterable(named):
