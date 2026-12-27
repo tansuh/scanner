@@ -309,6 +309,13 @@ class Staged(RepoTest):
                     self.write(name, bom + new.encode(codec))
                     self.assertIn(f"{name}:{line}  aws", self.scan("staged", status=1))
 
+    def test_report_says_what_was_covered(self):
+        self.assertIn("no secrets found (0 added lines scanned)", self.scan("staged", status=0))
+        self.write("a.py", "a\nb\n")
+        self.write("logo.png", b"\x89PNG\0\0\0\0")
+        out = self.scan("staged", status=0)
+        self.assertIn("(2 added lines scanned; 1 binary file skipped)", out)
+
     def test_not_a_repository(self):
         self.scan("staged", status=2, cwd=self.root.parent)
 
@@ -323,6 +330,13 @@ class Ignoring(RepoTest):
         self.scan("staged", status=0)
         self.write(".secretsignore", "value: AKIAQ3E\n")  # must match in full
         self.scan("staged", status=1)
+
+    def test_report_counts_what_was_ignored(self):
+        self.write("tests/a.txt", f"{AWS}\n{AWS}\n")
+        self.write("b.py", f"{AWS}\n")
+        self.write(".secretsignore", "path: tests/*\nvalue: AKIAQ3E.*\n")
+        out = self.scan("staged", status=0)
+        self.assertIn("(3 added lines scanned; ignored by .secretsignore: 1 file, 1 finding)", out)
 
     def test_mistakes_are_errors(self):
         for text in ("tests/*", "paths: tests/*", "value: (", "path:"):

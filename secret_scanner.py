@@ -346,6 +346,28 @@ class AddedLine(NamedTuple):
     text: str
 
 
+@dataclass
+class Coverage:
+    """What a scan looked at, so that "no secrets found" cannot mean "nothing scanned"."""
+
+    lines: int = 0
+    binary_files: int = 0
+    ignored_files: set[tuple[Optional[str], str]] = field(default_factory=set)
+    ignored_findings: int = 0
+
+    def __str__(self) -> str:
+        def count(n: int, noun: str) -> str:
+            return f"{n} {noun}" + ("" if n == 1 else "s")
+
+        parts = [count(self.lines, "added line") + " scanned"]
+        if self.binary_files:
+            parts.append(count(self.binary_files, "binary file") + " skipped")
+        ignored = [(len(self.ignored_files), "file"), (self.ignored_findings, "finding")]
+        if any(n for n, _ in ignored):
+            parts.append(f"ignored by {IGNORE_FILE}: " + ", ".join(count(n, noun) for n, noun in ignored if n))
+        return "; ".join(parts)
+
+
 def git(*args: str) -> str:
     result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
@@ -370,29 +392,30 @@ DIFF_OPTIONS = [
 ]  # fmt: skip
 
 
-def staged_lines() -> Iterator[AddedLine]:
-    return _run_diff(["diff", "--cached", *DIFF_OPTIONS])
+def staged_lines(coverage: Coverage) -> Iterator[AddedLine]:
+    return _run_diff(coverage, ["diff", "--cached", *DIFF_OPTIONS])
 
 
-def commit_lines(*revisions: str) -> Iterator[AddedLine]:
+def commit_lines(coverage: Coverage, *revisions: str) -> Iterator[AddedLine]:
     """Added lines of every commit, not of the net diff.
 
     A secret that one commit adds and the next removes is still in history.
     For merges, `-c` shows what the merge itself added, not what it brought in.
     """
     return _run_diff(
+        coverage,
         ["-c", "log.showRoot=true", "log", "--reverse", "--format=commit %H",
-         "--no-show-signature", "-c", *DIFF_OPTIONS, *revisions, "--"]
+         "--no-show-signature", "-c", *DIFF_OPTIONS, *revisions, "--"],
     )  # fmt: skip
 
 
-def _run_diff(args: list[str]) -> Iterator[AddedLine]:
+def _run_diff(coverage: Coverage, args: list[str]) -> Iterator[AddedLine]:
     process = subprocess.Popen(
         ["git", "-c", "core.quotePath=false", *args], stdout=subprocess.PIPE
     )
     assert process.stdout
     with process.stdout:
-        yield from parse_diff(process.stdout)
+        yield from parse_diff(process.stdout, coverage)
     if process.wait():
         raise ScanError(f"git exited with status {process.returncode}")
 
@@ -409,13 +432,14 @@ def _is_utf16(content: bytes) -> bool:
     return min(even, odd) == 0 and max(even, odd) * 3 >= len(content)
 
 
-def parse_diff(stream: Iterable[bytes]) -> Iterator[AddedLine]:
+def parse_diff(stream: Iterable[bytes], coverage: Optional[Coverage] = None) -> Iterator[AddedLine]:
     """Yield added lines from a Git patch, including combined (merge) patches.
 
     Hunk sizes are tracked, so that file content which imitates a diff header
     (an added line `++ b/x` shows as `+++ b/x`) is not mistaken for one.
     If the sizes do not add up, the scan fails instead of skipping the rest.
     """
+    coverage = coverage or Coverage()
     commit: Optional[str] = None
     path = ""
     binary = utf16 = False
@@ -444,8 +468,9 @@ def parse_diff(stream: Iterable[bytes]) -> Iterator[AddedLine]:
                 continue
             if utf16 or _is_utf16(content):
                 content = content.replace(b"\0", b"")
-            elif b"\0" in content:
+            elif b"\0" in content and not binary:
                 binary = True
+                coverage.binary_files += 1
             if not binary:
                 yield AddedLine(commit, path, number, content.decode("utf-8", "replace"))
             continue
@@ -543,14 +568,17 @@ class Finding:
         return f"{self.line.commit}:{self.line.path}:{self.match.rule}:{self.line.number}"
 
 
-def scan(lines: Iterable[AddedLine], allow: Allowlist) -> list[Finding]:
+def scan(lines: Iterable[AddedLine], allow: Allowlist, coverage: Coverage) -> list[Finding]:
     findings = []
     seen = set()
     for line in lines:
         if allow.allows_path(line.path):
+            coverage.ignored_files.add((line.commit, line.path))
             continue
+        coverage.lines += 1
         for match in scan_line(line.text, line.path):
             if allow.allows_value(match.secret):
+                coverage.ignored_findings += 1
                 continue
             finding = Finding(line, match)
             # In history, report a secret where it first appeared in the file.
@@ -560,7 +588,9 @@ def scan(lines: Iterable[AddedLine], allow: Allowlist) -> list[Finding]:
             if key in seen:
                 continue
             seen.add(key)
-            if finding.id not in allow.findings:
+            if finding.id in allow.findings:
+                coverage.ignored_findings += 1
+            else:
                 findings.append(finding)
     return findings
 
@@ -583,9 +613,9 @@ def _annotation(finding: Finding) -> str:
     )
 
 
-def report(findings: list[Finding], annotate: bool) -> int:
+def report(findings: list[Finding], coverage: Coverage, annotate: bool) -> int:
     if not findings:
-        print("secret-scanner: no secrets found")
+        print(f"secret-scanner: no secrets found ({coverage})")
         return 0
     for f in findings:
         place = f"{printable(f.line.path)}:{f.line.number}"
@@ -594,7 +624,7 @@ def report(findings: list[Finding], annotate: bool) -> int:
             print(f"         finding: {printable(f.id)}")
         if annotate:
             print(_annotation(f))
-    print(f"\n{len(findings)} possible secret(s) found.")
+    print(f"\n{len(findings)} possible secret(s) found ({coverage}).")
     if findings[0].line.commit:
         print(
             "These are already in Git history. Revoke and replace each real one: deleting the\n"
@@ -651,14 +681,14 @@ def ci_revisions(event_name: str, event: dict) -> list[str]:
     return [resolve("HEAD")]  # manual and scheduled runs scan everything
 
 
-def ci_lines() -> Iterator[AddedLine]:
+def ci_lines(coverage: Coverage) -> Iterator[AddedLine]:
     try:
         event_name = os.environ["GITHUB_EVENT_NAME"]
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text("utf-8"))
         revisions = ci_revisions(event_name, event)
     except KeyError as e:
         raise ScanError(f"`ci` must run in GitHub Actions; missing {e}") from None
-    return commit_lines(*revisions) if revisions else iter(())
+    return commit_lines(coverage, *revisions) if revisions else iter(())
 
 
 # --------------------------------------------------------------------------
@@ -720,15 +750,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.command == "install":
             return install(root)
         allow = Allowlist.load(root / IGNORE_FILE)
+        coverage = Coverage()
         if args.command == "staged":
-            lines = staged_lines()
+            lines = staged_lines(coverage)
         elif args.command == "range":
-            lines = commit_lines(resolve(args.head), "^" + resolve(args.base))
+            lines = commit_lines(coverage, resolve(args.head), "^" + resolve(args.base))
         elif args.command == "history":
-            lines = commit_lines(resolve(args.rev))
+            lines = commit_lines(coverage, resolve(args.rev))
         else:
-            lines = ci_lines()
-        return report(scan(lines, allow), annotate=args.command == "ci")
+            lines = ci_lines(coverage)
+        return report(scan(lines, allow, coverage), coverage, annotate=args.command == "ci")
     except (ScanError, OSError, ValueError) as e:
         print(f"secret-scanner: error: {e}", file=sys.stderr)
         return 2

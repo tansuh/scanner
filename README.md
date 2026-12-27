@@ -30,6 +30,9 @@ repos:
       - id: secret-scanner
 ```
 
+The hook checks staged changes only. `pre-commit run --all-files` is **not** a full scan: with
+nothing staged it reports `0 added lines scanned`. Use `secret_scanner.py history` instead.
+
 ## GitHub Action
 
 ```yaml
