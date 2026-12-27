@@ -131,7 +131,7 @@ yet, use `value:` for that. A `finding:` entry contains the commit ID, which cha
 branch is squashed or rebased, so the entry would stop working on `main`.
 
 Moving or renaming a file counts as adding its lines, so an old secret in it is reported again.
-The same goes for merging a branch that contains one.
+Merging a branch that contains a secret is blocked too, unless a `finding:` entry allows it.
 
 ## Commands
 

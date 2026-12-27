@@ -492,6 +492,71 @@ class History(RepoTest):
         self.assertFalse((self.root / "pwned").exists())
 
 
+class MergeWithAllowedFindings(RepoTest):
+    def start(self, content=AWS, rule="aws-access-key", allow=True):
+        """Leave `feat` checked out, with a finding on `main` that is not in `feat`."""
+        self.commit("shared.txt", "one\n")
+        self.git("checkout", "-qb", "feat")
+        self.commit("feat.txt")  # otherwise Git fast-forwards and runs no hook
+        self.git("checkout", "-q", "main")
+        sha = self.commit("old.pem", content)
+        if allow:
+            self.commit(".secretsignore", f"finding: {sha}:old.pem:{rule}:1\n")
+        self.commit("shared.txt", "main\n")
+
+    def merge(self):
+        self.git("checkout", "-q", "feat")
+        self.scan("install", status=0)
+        r = self.git("merge", "--no-edit", "main", check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def finish_conflict(self, resolution):
+        self.write("shared.txt", resolution)
+        r = self.git("commit", "--no-edit", check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def conflict(self):
+        self.git("checkout", "-q", "feat")
+        self.commit("shared.txt", "feat\n")
+        status, output = self.merge()
+        self.assertIn("CONFLICT", output)
+
+    def test_clean_merge(self):
+        self.start()
+        status, output = self.merge()
+        self.assertEqual(status, 0, output)
+        self.assertIn("ignored by .secretsignore: 1 finding", output)
+
+    def test_merge_with_a_conflict(self):
+        self.start()
+        self.conflict()
+        status, output = self.finish_conflict("both\n")
+        self.assertEqual(status, 0, output)
+
+    def test_secret_added_while_resolving_a_conflict(self):
+        self.start()
+        self.conflict()
+        status, output = self.finish_conflict(f"{GITHUB}\n")
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  shared.txt:1", output)
+        self.assertNotIn("BLOCKED  old.pem", output)
+
+    def test_finding_that_is_not_allowed(self):
+        self.start(allow=False)
+        status, output = self.merge()
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  old.pem:1", output)
+
+    def test_allowed_private_key_replaced_by_another(self):
+        header = "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+        self.start(header + R + "\n", "private-key")
+        self.commit("old.pem", "")
+        self.commit("old.pem", header + R[::-1] + "\n")
+        status, output = self.merge()
+        self.assertNotEqual(status, 0)
+        self.assertIn("BLOCKED  old.pem:1", output)
+
+
 class Ci(RepoTest):
     def ci(self, name, event, status, raw=False):
         path = self.root.parent / "event.json"

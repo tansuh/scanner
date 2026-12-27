@@ -635,6 +635,39 @@ def scan(lines: Iterable[AddedLine], allow: Allowlist, coverage: Coverage) -> li
     return findings
 
 
+def _heads_being_merged() -> list[str]:
+    """Git names them in the environment of pre-merge-commit, and in MERGE_HEAD for pre-commit."""
+    heads = [name[len("GITHEAD_") :] for name in os.environ if name.startswith("GITHEAD_")]
+    merge_head = Path(git("rev-parse", "--git-path", "MERGE_HEAD"))
+    if merge_head.exists():
+        heads += merge_head.read_text().split()
+    return [resolve(head) for head in heads]
+
+
+def _identity(finding: Finding) -> tuple:
+    # Private keys all share one header, so the line number has to tell them apart.
+    number = finding.line.number if finding.match.rule == "private-key" else None
+    return (finding.line.path, finding.match.rule, finding.match.secret, number)
+
+
+def drop_allowed_in_merge(findings: list[Finding], allow: Allowlist, coverage: Coverage) -> list[Finding]:
+    """Apply `finding:` entries to a merge, whose staged lines do not name the commit they came from."""
+    if not findings or not allow.findings:
+        return findings
+    heads = _heads_being_merged()
+    if not heads:
+        return findings
+    # Compare against every incoming finding, so leave the `finding:` entries out.
+    others = Allowlist(paths=allow.paths, values=allow.values)
+    incoming = scan(commit_lines(Coverage(), *heads, "^" + resolve("HEAD")), others, Coverage())
+    allowed = {_identity(f) for f in incoming if f.id in allow.findings}
+    # Two private keys can look the same here. If one of them is not allowed, block.
+    allowed -= {_identity(f) for f in incoming if f.id not in allow.findings}
+    kept = [f for f in findings if _identity(f) not in allowed]
+    coverage.ignored_findings += len(findings) - len(kept)
+    return kept
+
+
 def printable(s: str) -> str:
     """File names may contain control characters; do not send them to a terminal."""
     return "".join(c if c.isprintable() else "?" for c in s)
@@ -834,6 +867,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             lines = ci_lines(coverage)
         findings = scan(lines, allow, coverage)
+        if args.command == "staged":
+            findings = drop_allowed_in_merge(findings, allow, coverage)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if args.command == "ci" and summary:
             write_summary(summary, findings, coverage)
